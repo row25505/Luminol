@@ -431,6 +431,15 @@ static void gal_send_err(uint16_t req_id, uint8_t status) {
  * Wi-Fi High-Speed Performance Mode & Optional Standalone AP Helpers
  * ============================================================================ */
 
+static int gal_is_ap_iface(const S5NetStatus *ns) {
+    if (!ns) return 0;
+    if (ns->if_name[0] != '\0') {
+        return (ns->if_name[0] == 'a' && ns->if_name[1] == 'p' &&
+                ns->if_name[2] == '0' && ns->if_name[3] == '\0') ? 1 : 0;
+    }
+    return (ns->ipv4_be == 0x0136A8C0u) ? 1 : 0;
+}
+
 static int gal_apply_perf(int enable_fast) {
     if (!s_api || !s_api->net_wifi_ctrl || !s_api->net_is_enabled || !s_api->net_is_enabled())
         return -1;
@@ -454,55 +463,58 @@ static int gal_apply_perf(int enable_fast) {
     return 0;
 }
 
-/* Returns: 0 = AP state applied, 1 = skipped because external STA link is already up, -1 = error */
-static int gal_apply_ap_ch(int enable_ap, uint8_t channel) {
+/* Returns: 0 = AP started/active/stopped, 1 = skipped because external STA link is already up,
+ *          S5_NET_ERR_BUSY (-7) if stock Wi-Fi owns MT6630, or <0 on other error.
+ * Note: s5netd wifi_ctrl_start_ap() calls wifi_ctrl_teardown() itself and honors
+ * S5_NET_WIFI_F_HIGH_SPEED directly in req.flags (no redundant MODE_STOP needed on band switch). */
+static int gal_apply_ap_ch(int enable_ap, uint8_t channel, int high_speed) {
     if (!s_api || !s_api->net_wifi_ctrl || !s_api->net_is_enabled || !s_api->net_is_enabled())
         return -1;
     uint8_t want_ch = (channel == 6u) ? 6u : 36u;
-    if (enable_ap && s_srv.ap_started && s_srv.ap_channel != want_ch) {
-        /* Band switch requested (e.g. 5 GHz <-> 2.4 GHz): tear down current AP first */
-        S5NetWifiCtrlReq stop_req;
-        memset(&stop_req, 0, sizeof(stop_req));
-        stop_req.mode = S5_NET_WIFI_MODE_STOP;
-        (void)s_api->net_wifi_ctrl(&stop_req);
-        s_srv.ap_started = 0u;
-        s_srv.ap_channel = 0u;
-    }
-    if (enable_ap && !s_srv.ap_started) {
-        /* Never tear down an already-connected Wi-Fi STA link (e.g. home LAN) */
-        S5NetStatus ns;
-        memset(&ns, 0, sizeof(ns));
-        if (s_api->net_get_status && s_api->net_get_status(&ns) == 0 &&
-            ns.wifi_up && ns.ipv4_be != 0u && ns.ipv4_be != 0x0136A8C0u) {
-            return 1;
+    if (enable_ap) {
+        if (s_srv.ap_started && s_srv.ap_channel == want_ch) {
+            (void)gal_apply_perf(high_speed ? 1 : 0);
+            return 0;
+        }
+        if (!s_srv.ap_started) {
+            /* Never tear down an already-connected external Wi-Fi STA link (e.g. home LAN) */
+            S5NetStatus ns;
+            memset(&ns, 0, sizeof(ns));
+            if (s_api->net_get_status && s_api->net_get_status(&ns) == 0 &&
+                ns.wifi_up && ns.ipv4_be != 0u && !gal_is_ap_iface(&ns)) {
+                return 1;
+            }
         }
         gal_ensure_ap_creds();
         S5NetWifiCtrlReq req;
         memset(&req, 0, sizeof(req));
         req.mode    = S5_NET_WIFI_MODE_AP;
         req.channel = want_ch; /* 36 = 5 GHz VHT80, 6 = 2.4 GHz */
-        req.flags   = 0u;      /* Auto WPA3-SAE / WPA2 */
+        req.flags   = high_speed ? S5_NET_WIFI_F_HIGH_SPEED : 0u;
         req.ipv4_be = 0u;      /* Default 192.168.54.1 */
         for (uint32_t i = 0u; s_srv.ap_ssid[i] && i < 31u; ++i) req.ssid[i] = s_srv.ap_ssid[i];
         for (uint32_t i = 0u; s_srv.ap_psk[i]  && i < 63u; ++i) req.psk[i]  = s_srv.ap_psk[i];
-        if (s_api->net_wifi_ctrl(&req) != S5_NET_OK) return -1;
-        s_srv.ap_started = 1u;
-        s_srv.ap_channel = want_ch;
+        int wrc = s_api->net_wifi_ctrl(&req);
+        if (wrc != S5_NET_OK) return wrc;
+        s_srv.ap_started   = 1u;
+        s_srv.ap_channel   = want_ch;
+        s_srv.perf_boosted = high_speed ? 1u : 0u;
         return 0;
-    } else if (!enable_ap && s_srv.ap_started) {
+    } else if (s_srv.ap_started) {
         S5NetWifiCtrlReq req;
         memset(&req, 0, sizeof(req));
         req.mode = S5_NET_WIFI_MODE_STOP;
         (void)s_api->net_wifi_ctrl(&req);
-        s_srv.ap_started = 0u;
-        s_srv.ap_channel = 0u;
+        s_srv.ap_started   = 0u;
+        s_srv.ap_channel   = 0u;
+        s_srv.perf_boosted = 0u; /* wifi_ctrl_teardown() resets CPU3 perf + SDIO HS */
     }
     return 0;
 }
 
 static void gal_apply_ap(int enable_ap) {
     uint8_t ch = (s_srv.ap_req_channel == 6u) ? 6u : 36u;
-    (void)gal_apply_ap_ch(enable_ap, ch);
+    (void)gal_apply_ap_ch(enable_ap, ch, s_srv.perf_boosted ? 1 : 0);
 }
 
 /* ============================================================================
@@ -2013,10 +2025,11 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
                 0u,
                 S5_NET_BUDP_F_AC_VI | S5_NET_BUDP_F_REUSEADDR,
                 on_budp_ev, 0);
-        if (s_ap_en && !s_srv.ap_started)
-            gal_apply_ap(1);
         if (s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
     }
+    /* Retry deferred AP start once linux_ready is up (never tramples active STA link) */
+    if (has_ns && ns.linux_ready && s_ap_en && !s_srv.ap_started && !ns.wifi_up)
+        gal_apply_ap(1);
 
     /* While idle with Wi-Fi up, emit a 48B LGLD beacon every 2s so iOS auto-discovers immediately */
     if (has_ns && ns.linux_ready && ns.wifi_up && ns.ipv4_be != 0u &&
@@ -2154,8 +2167,11 @@ static void gal_stop_service(int is_power_off) {
             }
         }
 
-        gal_apply_perf(0);
-        gal_apply_ap(0);
+        if (s_srv.ap_started) {
+            gal_apply_ap(0); /* MODE_STOP teardown clears perf + SDIO HS on CPU3 too */
+        } else {
+            (void)gal_apply_perf(0);
+        }
         if (s_srv.net_ref_held && s_api->net_set_enabled)
             (void)s_api->net_set_enabled(0);
     }
@@ -2324,33 +2340,45 @@ static void ui_act_rescan(void *ctx) {
 static int gal_svc_remote_start(uint8_t band, uint8_t high_speed) {
     if (gal_load_u8(&s_tearing_down) || !s_api) return -1;
     uint8_t want_ch = (band == 2u) ? 6u : 36u;
+    int started_here = 0;
+
+    /* Start service first WITHOUT pre-setting s_ap_en so gal_timer_cb() inside
+     * gal_start_service() doesn't race/swallow AP errors or send MODE_AP twice. */
+    if (!gal_load_u8(&s_running)) {
+        if (gal_start_service(0) != 0) return -1;
+        s_enable = 1;
+        started_here = 1;
+    }
+
     if (band != 0u) {
         s_srv.ap_req_channel = want_ch;
         s_ap_en = 1;
-    }
-    if (!gal_load_u8(&s_running)) {
-        if (gal_start_service(0) != 0) {
-            if (band != 0u) s_ap_en = 0;
-            return -1;
-        }
-        s_enable = 1;
-    }
-    if (band != 0u) {
         S5NetStatus ns;
         memset(&ns, 0, sizeof(ns));
         if (s_api->net_get_status && s_api->net_get_status(&ns) == 0 && ns.linux_ready) {
-            int ap_rc = gal_apply_ap_ch(1, want_ch);
+            int ap_rc = gal_apply_ap_ch(1, want_ch, high_speed ? 1 : 0);
             if (ap_rc < 0) {
                 s_ap_en = 0;
-                return -1;
+                /* BUG-3: Roll back freshly started service so heap/timer aren't leaked on failure */
+                if (started_here) {
+                    s_enable = 0;
+                    gal_stop_service(0);
+                }
+                return ap_rc;
             }
             if (ap_rc > 0) {
-                /* External STA link is already up; preserve it and do not claim AP active */
+                /* External STA link is already up; preserve it and apply perf on STA */
                 s_ap_en = 0;
+                (void)gal_apply_perf(high_speed ? 1 : 0);
             }
+        } else {
+            /* linux_ready not up yet: record desired perf so gal_apply_ap(1) passes it in MODE_AP */
+            s_srv.perf_boosted = high_speed ? 1u : 0u;
         }
+    } else {
+        (void)gal_apply_perf(high_speed ? 1 : 0);
     }
-    (void)gal_apply_perf(high_speed ? 1 : 0);
+
     if (s_api->ui_toast) s_api->ui_toast("gal.toast.on", 1500u);
     if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
         s_api->ui_invalidate();
@@ -2369,11 +2397,6 @@ static int gal_svc_remote_stop(uint8_t stop_service) {
     if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
         s_api->ui_invalidate();
     return 0;
-}
-
-static int gal_svc_remote_set_perf(uint8_t high_speed) {
-    if (gal_load_u8(&s_tearing_down) || !gal_load_u8(&s_running)) return -1;
-    return gal_apply_perf(high_speed ? 1 : 0);
 }
 
 static int gal_svc_get_wifi_info(S5GaliosWifiInfo *out) {
@@ -2413,12 +2436,11 @@ static int gal_svc_get_wifi_info(S5GaliosWifiInfo *out) {
 }
 
 static const S5GaliosSvc s_galios_svc = {
-    .version         = S5_GALIOS_SVC_VER,
-    .struct_size     = (uint32_t)sizeof(S5GaliosSvc),
-    .remote_start    = gal_svc_remote_start,
-    .remote_stop     = gal_svc_remote_stop,
-    .remote_set_perf = gal_svc_remote_set_perf,
-    .get_wifi_info   = gal_svc_get_wifi_info,
+    .version       = S5_GALIOS_SVC_VER,
+    .struct_size   = (uint32_t)sizeof(S5GaliosSvc),
+    .remote_start  = gal_svc_remote_start,
+    .remote_stop   = gal_svc_remote_stop,
+    .get_wifi_info = gal_svc_get_wifi_info,
 };
 
 /* ============================================================================

@@ -276,7 +276,9 @@ static int      s_mock_wifi_up = 1;
 static uint32_t s_mock_ipv4_be = 0x2D01A8C0u; /* 192.168.1.45 */
 static uint8_t  s_mock_wifi_last_mode = 0u;
 static uint8_t  s_mock_wifi_last_ch = 0u;
+static uint32_t s_mock_wifi_last_flags = 0u;
 static uint32_t s_mock_wifi_ctrl_calls = 0u;
+static int      s_mock_wifi_ctrl_rc = S5_NET_OK;
 
 typedef struct {
     s5_sched_job_cb cb;
@@ -319,7 +321,9 @@ static void mock_reset_all(void) {
     s_mock_ipv4_be = 0x2D01A8C0u;
     s_mock_wifi_last_mode = 0u;
     s_mock_wifi_last_ch = 0u;
+    s_mock_wifi_last_flags = 0u;
     s_mock_wifi_ctrl_calls = 0u;
+    s_mock_wifi_ctrl_rc = S5_NET_OK;
 }
 
 static void *mock_alloc(uint32_t sz, uint32_t align) {
@@ -480,9 +484,10 @@ static int mock_net_poll(void) {
 static int mock_net_wifi_ctrl(const S5NetWifiCtrlReq *req) {
     if (!req) return -1;
     s_mock_wifi_ctrl_calls++;
-    s_mock_wifi_last_mode = req->mode;
-    s_mock_wifi_last_ch   = req->channel;
-    return S5_NET_OK;
+    s_mock_wifi_last_mode  = req->mode;
+    s_mock_wifi_last_ch    = req->channel;
+    s_mock_wifi_last_flags = req->flags;
+    return s_mock_wifi_ctrl_rc;
 }
 static int mock_kv_get_i32(S5KvHandle h, const char *k, int32_t *out) {
     (void)h;
@@ -1034,10 +1039,12 @@ static void test_galios_svc(void) {
     assert(s_galios_svc.version == S5_GALIOS_SVC_VER);
     assert(s_galios_svc.struct_size == (uint32_t)sizeof(S5GaliosSvc));
 
-    /* Start 5G AP + Wireless Album remotely */
+    /* Start 5G AP + High-Speed passed directly in MODE_AP flags (BUG-2 fix) */
     assert(s_galios_svc.remote_start(5u, 1u) == 0);
     assert(s_enable == 1 && s_ap_en == 1 && s_srv.ap_started == 1u && s_srv.ap_channel == 36u);
     assert(s_srv.perf_boosted == 1u);
+    assert(s_mock_wifi_last_mode == S5_NET_WIFI_MODE_AP && s_mock_wifi_last_ch == 36u &&
+           (s_mock_wifi_last_flags & S5_NET_WIFI_F_HIGH_SPEED) != 0u);
 
     S5GaliosWifiInfo info;
     assert(s_galios_svc.get_wifi_info(&info) == 0);
@@ -1050,19 +1057,31 @@ static void test_galios_svc(void) {
     assert(info.ipv4_be == 0x0136A8C0u);
     assert(strncmp(info.ssid, "Luminol-S5-", 11u) == 0 && strlen(info.psk) == 10u);
 
-    /* Switch to 2.4G AP (ch 6) cleanly & verify high_speed=0 clears perf_boosted */
+    /* Band switch 5G -> 2.4G with high_speed=1 preserves S5_NET_WIFI_F_HIGH_SPEED on MODE_AP (BUG-2) */
+    uint32_t calls_before = s_mock_wifi_ctrl_calls;
+    assert(s_galios_svc.remote_start(2u, 1u) == 0);
+    assert(s_mock_wifi_ctrl_calls == calls_before + 1u); /* Single MODE_AP, no redundant MODE_STOP */
+    assert(s_srv.ap_started == 1u && s_srv.ap_channel == 6u && s_srv.perf_boosted == 1u);
+    assert(s_mock_wifi_last_mode == S5_NET_WIFI_MODE_AP && s_mock_wifi_last_ch == 6u &&
+           (s_mock_wifi_last_flags & S5_NET_WIFI_F_HIGH_SPEED) != 0u);
+
+    /* Same-channel high_speed=0 clears perf_boosted cleanly */
     assert(s_galios_svc.remote_start(2u, 0u) == 0);
     assert(s_srv.ap_started == 1u && s_srv.ap_channel == 6u && s_srv.perf_boosted == 0u);
     assert(s_galios_svc.get_wifi_info(&info) == 0 && info.band == 2u && info.channel == 6u);
 
-    /* Toggle perf ON then OFF, then stop AP + service */
-    assert(s_galios_svc.remote_set_perf(1u) == 0 && s_srv.perf_boosted == 1u);
-    assert(s_galios_svc.remote_set_perf(0u) == 0 && s_srv.perf_boosted == 0u);
+    /* Stop AP + service */
     assert(s_galios_svc.remote_stop(1u) == 0);
-    assert(s_enable == 0 && s_ap_en == 0 && s_srv.ap_started == 0u);
+    assert(s_enable == 0 && s_ap_en == 0 && s_srv.ap_started == 0u && s_srv.perf_boosted == 0u);
     assert(s_galios_svc.get_wifi_info(&info) == 0);
     assert((info.flags & (S5_GAL_WIFI_F_RUNNING | S5_GAL_WIFI_F_AP_ACTIVE)) == 0u);
     assert(info.tcp_port == 0u && info.psk[0] == '\0');
+
+    /* BUG-3: Failed AP start rolls back freshly started service cleanly (0 heap/timer leak) */
+    s_mock_wifi_ctrl_rc = S5_NET_ERR_BUSY;
+    assert(s_galios_svc.remote_start(5u, 1u) == S5_NET_ERR_BUSY);
+    assert(s_enable == 0 && s_ap_en == 0 && s_running == 0u && s_srv.ap_started == 0u);
+    s_mock_wifi_ctrl_rc = S5_NET_OK;
 
     /* External STA LAN already up -> remote_start(5,0) MUST preserve STA & never leak AP SSID/PSK */
     s_mock_wifi_up = 1;
@@ -1076,7 +1095,7 @@ static void test_galios_svc(void) {
     assert(info.ipv4_be == 0x2D01A8C0u && info.ssid[0] == '\0' && info.psk[0] == '\0' && info.band == 0u);
     assert(s_galios_svc.remote_stop(1u) == 0);
 
-    printf("[PASS] 6. S5GaliosSvc: remote 5G/2.4G AP start, STA preservation, creds, perf toggle & clean stop\n");
+    printf("[PASS] 6. S5GaliosSvc: remote 5G/2.4G AP start, band-switch HS, BUSY rollback, STA preservation & clean stop\n");
 }
 
 int main(void) {
