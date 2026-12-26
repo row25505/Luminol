@@ -271,6 +271,7 @@ static S5PhotoEffectSpec s_mock_photo_spec;
 static int      s_mock_photo_reg_cnt = 0;
 static int      s_mock_photo_unreg_cnt = 0;
 static int      s_mock_add_mp4_to_dir = 0;
+static int      s_mock_dir_busy = 0;
 
 typedef struct {
     s5_sched_job_cb cb;
@@ -305,6 +306,11 @@ static void mock_reset_all(void) {
     s_mock_budp_last_len = 0u;
     s_mock_budp_send_cnt = 0;
     s_mock_kv_ap_seed = 0;
+    s_mock_unlink_cnt = 0;
+    s_mock_photo_reg_cnt = 0;
+    s_mock_photo_unreg_cnt = 0;
+    s_mock_add_mp4_to_dir = 0;
+    s_mock_dir_busy = 0;
 }
 
 static void *mock_alloc(uint32_t sz, uint32_t align) {
@@ -709,6 +715,7 @@ static void test_plugin_runtime_and_security(void) {
 }
 
 static int mock_dir_list_delete_suite(const char *path, s5_dir_cb cb, void *ctx) {
+    if (s_mock_dir_busy) return -7; /* S5_ERR_BUSY */
     S5DirEntry e;
     memset(&e, 0, sizeof(e));
     if (strcmp(path, "A:\\DCIM") == 0) {
@@ -867,8 +874,37 @@ static void test_safe_delete(void) {
     assert(s_mock_unlink_cnt == 3 && strcmp(s_mock_unlinked[2], "A:\\DCIM\\100_PANA\\P1000001.JPG") == 0);
     assert(gal_store_live_count(&s_store, 0u) == 1u);
 
+    /* P2-9: Requesting GAL_DEL_MASK_RAW on JPG-only item returns NOT_FOUND (not IO) */
+    s_store.slots[0].items[1].flags &= (uint8_t)~GAL_ITEM_F_PROTECTED;
+    build_del_req(dreq, 2u, 0u, GAL_DEL_MASK_RAW, GAL_MEDIA_JPG, 20000u, 0u, "100_PANA", "P1000002");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 13u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_NOT_FOUND && s_mock_unlink_cnt == 3);
+
+    /* P1-4: Deleting from unscanned slot returns NOT_FOUND immediately without triggering scan */
+    build_del_req(dreq, 100001u, 1u, GAL_DEL_MASK_JPG, GAL_MEDIA_JPG, 1000u, 0u, "100_PANA", "P2000001");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 14u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_NOT_FOUND && s_mock_unlink_cnt == 3);
+
+    /* P1-1: Video delete with GAL_DEL_MASK_RAW ONLY MUST return INVAL and NOT unlink video */
     gal_stop_service(0);
-    printf("[PASS] 4. Safe delete: CAP_DELETE, RDONLY protected guard, 6-field mismatch/traversal reject, partial RAW+JPG & tombstone obj_id stability\n");
+    mock_reset_all();
+    setup_plugin_api();
+    s_mock_add_mp4_to_dir = 1;
+    s_api_store.dir_list = mock_dir_list_delete_suite;
+    assert(gal_start_service(0) == 0);
+    on_tcp_accept(0, 10, 203, 0x0A01A8C0u, 41002u);
+    send_client_frame(203, GAL_CMD_HELLO, 1u, hello_req, sizeof(hello_req));
+    mock_drain_jobs(16);
+    /* P1000004.MP4 is newest -> obj_id = 1 */
+    build_del_req(dreq, 1u, 0u, GAL_DEL_MASK_RAW, GAL_MEDIA_MP4, 5000000u, 0u, "100_PANA", "P1000004");
+    s_mock_tx_wire_len = 0u; send_client_frame(203, GAL_CMD_DELETE, 2u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_INVAL && s_mock_unlink_cnt == 0);
+
+    gal_stop_service(0);
+    printf("[PASS] 4. Safe delete: CAP_DELETE, RDONLY guard, 6-field/traversal reject, video mask guard, unscanned no-scan & tombstone obj_id stability\n");
 }
 
 static void test_live_sync(void) {
@@ -906,10 +942,13 @@ static void test_live_sync(void) {
     assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 4u) == 3u);
     assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) == 0u);
 
-    /* Shutter fires: on_exif leaves out_note empty, reports SHOT_SETTLING before 900ms */
+    /* P1-3: shot_ms slightly ahead of timer's captured now_ms MUST NOT underflow and trigger early! */
     char note[S5_PHOTO_EXIF_NOTE_MAX]; note[0] = 'X'; note[1] = '\0';
+    s_mock_tick_ms += 10u;
     s_mock_photo_spec.on_exif(s_mock_photo_spec.ctx, note, sizeof(note));
     assert(note[0] == '\0');
+    gal_timer_cb(0, s_mock_tick_ms - 5u);
+    assert(s_srv.change_seq == 0u);
     s_mock_tick_ms += 400u;
     gal_timer_cb(0, s_mock_tick_ms);
     s_mock_tx_wire_len = 0u;
@@ -917,21 +956,41 @@ static void test_live_sync(void) {
     assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 0u) == 0u);
     assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) & GAL_STAT_F_SHOT_SETTLING) != 0u);
 
-    /* Advance past 900ms burst settle window -> change_seq bumps to 1, SHOT_SETTLING clears! */
-    s_mock_tick_ms += 600u;
+    /* P2-6: probe_due_ms wrap to 0u at 0xFFFFF830u MUST still arm follow-up probe */
+    s_srv.last_shot_ms = 0xFFFFF830u - 1000u;
+    s_mock_tick_ms = 0xFFFFF830u;
     gal_timer_cb(0, s_mock_tick_ms);
-    s_mock_tx_wire_len = 0u;
-    send_client_frame(301, GAL_CMD_POLL_STATUS, 4u, 0, 0u);
-    assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 0u) == 1u);
-    assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) & GAL_STAT_F_SHOT_SETTLING) == 0u);
+    assert(s_srv.change_seq == 1u && s_srv.probe_due_armed == 1u && s_srv.probe_due_ms == 0u);
+    s_mock_tick_ms = 500u;
+    s_srv.probe_last_ms = s_mock_tick_ms;
 
-    /* New video appears with NO on_exif -> read-only idle probe bumps change_seq to 2 without mutating items[]! */
+    /* P1-2: Transient S5_ERR_BUSY (-7) during probe MUST NOT poison baseline or bump change_seq! */
+    s_mock_dir_busy = 1;
+    s_mock_tick_ms += 6500u;
+    gal_timer_cb(0, s_mock_tick_ms);
+    mock_drain_jobs(8);
+    assert(s_srv.change_seq == 1u);
+    s_mock_dir_busy = 0;
+
+    /* New video appears with NO on_exif -> single-dir round-robin probe detects it cleanly without mutating items[]! */
     s_mock_add_mp4_to_dir = 1;
+    s_srv.probe_slot_next = 0u;
+    s_srv.probe_phase = 1u;
+    s_srv.probe_dir_idx = 0u;
     s_mock_tick_ms += 6500u;
     gal_timer_cb(0, s_mock_tick_ms);
     mock_drain_jobs(8);
     assert(s_srv.change_seq == 2u);
     assert(s_store.slots[0].item_count == 3u); /* Read-only: zero obj_id shift! */
+
+    /* P1-5: Shot arriving mid-async-scan MUST NOT be swallowed when scan finishes! */
+    uint8_t lreq[8] = { GAL_SLOT_ALL, 1u, 10u, 0u, 0u, 0u, 0u, 0u };
+    send_client_frame(301, GAL_CMD_LIST, 5u, lreq, sizeof(lreq));
+    assert(s_srv.scan_active == 1u);
+    s_mock_photo_spec.on_exif(s_mock_photo_spec.ctx, note, sizeof(note));
+    mock_drain_jobs(16);
+    assert(s_srv.scan_active == 0u);
+    assert(__atomic_load_n(&s_srv.shot_seq, __ATOMIC_ACQUIRE) != s_srv.last_notified_shot_seq);
 
     /* Normal stop unregisters observer; POWER_OFF skips unregister (P0-1) */
     gal_stop_service(0);
@@ -941,7 +1000,7 @@ static void test_live_sync(void) {
     assert(s_mock_photo_unreg_cnt == 1 && s_photo_h == S5_PHOTO_INVALID_HANDLE);
 
     s_mock_add_mp4_to_dir = 0;
-    printf("[PASS] 5. Live sync: zero-overhead on_exif observer, 900ms burst debounce, read-only idle probe & POWER_OFF guard\n");
+    printf("[PASS] 5. Live sync: zero-overhead observer, wrap-safe debounce, BUSY-safe single-dir probe, mid-scan shot safety & POWER_OFF guard\n");
 }
 
 int main(void) {

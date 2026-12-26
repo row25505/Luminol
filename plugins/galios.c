@@ -236,18 +236,22 @@ typedef struct {
     char     del_dir[9];
     char     del_stem[17];
 
-    /* Live-sync shutter observer & read-only idle probe state */
+    /* Live-sync shutter observer & read-only single-dir idle probe state */
     uint32_t shot_seq;
     uint32_t last_shot_ms;
     uint32_t last_notified_shot_seq;
+    uint32_t scan_start_shot_seq;
     uint32_t change_seq;
     uint32_t probe_last_ms;
     uint32_t probe_due_ms;
     uint32_t probe_gen;
     uint8_t  probe_active;
     uint8_t  probe_retry;
+    uint8_t  probe_due_armed;
     uint8_t  probe_slot_next;
-    uint8_t  pad_p0;
+    uint8_t  probe_dir_idx;
+    uint8_t  probe_phase; /* 0 = root, 1 = subdir[probe_dir_idx] */
+    uint8_t  pad_p0[2];
 
     GalStream strm;
 } GalServer;
@@ -886,10 +890,8 @@ static void gal_finish_async_scan(void) {
     s_srv.scan_retry     = 0u;
     s_srv.scan_wait_kind = GAL_SCAN_WAIT_NONE;
 
-    /* Capture read-only DCIM change-detection baselines & sync shutter counter */
-    if (s_store.slots[0].scanned) gal_store_capture_baseline_sig(&s_store, 0u);
-    if (s_store.slots[1].scanned) gal_store_capture_baseline_sig(&s_store, 1u);
-    s_srv.last_notified_shot_seq = __atomic_load_n(&s_srv.shot_seq, __ATOMIC_ACQUIRE);
+    /* P1-5: Restore shot_seq snapshotted at scan START (never swallow shots fired mid-scan!) */
+    s_srv.last_notified_shot_seq = s_srv.scan_start_shot_seq;
 
     if (wait_kind == GAL_SCAN_WAIT_HELLO) {
         if (s_srv.conn_id >= 0) gal_emit_hello_rsp(req_id);
@@ -946,15 +948,16 @@ static int gal_start_async_scan(uint8_t slot_mask, int force, uint8_t wait_kind,
                                 uint16_t list_limit, uint32_t list_start) {
     if (s_srv.scan_active) return -1;
     s_srv.scan_gen++;
-    s_srv.scan_active     = 1u;
-    s_srv.scan_retry      = 0u;
-    s_srv.scan_slot_mask  = slot_mask;
-    s_srv.scan_force      = force ? 1u : 0u;
-    s_srv.scan_wait_kind  = wait_kind;
-    s_srv.scan_req_id     = req_id;
-    s_srv.scan_list_slot  = list_slot;
-    s_srv.scan_list_limit = list_limit;
-    s_srv.scan_list_start = list_start;
+    s_srv.scan_active         = 1u;
+    s_srv.scan_retry          = 0u;
+    s_srv.scan_slot_mask      = slot_mask;
+    s_srv.scan_force          = force ? 1u : 0u;
+    s_srv.scan_wait_kind      = wait_kind;
+    s_srv.scan_req_id         = req_id;
+    s_srv.scan_list_slot      = list_slot;
+    s_srv.scan_list_limit     = list_limit;
+    s_srv.scan_list_start     = list_start;
+    s_srv.scan_start_shot_seq = __atomic_load_n(&s_srv.shot_seq, __ATOMIC_ACQUIRE);
 
     if (s_api && s_api->sched_post_deferred &&
         s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, gal_scan_job,
@@ -1085,9 +1088,37 @@ static void gal_probe_job(void *ctx) {
         return;
     }
 
+    /* Strictly ONE dir_list() call per deferred tick (keeps s5_sched <= 4 ms budget).
+     * Alternates root and round-robin DCF subdirs so ALL folders are monitored. */
     uint8_t slot = s_srv.probe_slot_next & 1u;
-    s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
-    if (gal_store_check_slot_changed(&s_store, slot) != 0) {
+    const GalSlotCache *sc = &s_store.slots[slot];
+    if (!sc->scanned) {
+        s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
+        s_srv.probe_phase = 0u;
+        s_srv.probe_dir_idx = 0u;
+        return;
+    }
+
+    int chg = -1;
+    if (s_srv.probe_phase == 0u || sc->dir_count == 0u) {
+        chg = gal_store_probe_root_changed(&s_store, slot);
+        if (sc->dir_count > 0u) {
+            s_srv.probe_phase = 1u;
+            s_srv.probe_dir_idx = 0u;
+        } else {
+            s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
+            s_srv.probe_phase = 0u;
+        }
+    } else {
+        chg = gal_store_probe_dir_changed(&s_store, slot, s_srv.probe_dir_idx);
+        s_srv.probe_dir_idx++;
+        if (s_srv.probe_dir_idx >= sc->dir_count || s_srv.probe_dir_idx >= GAL_STORE_MAX_DIRS) {
+            s_srv.probe_dir_idx = 0u;
+            s_srv.probe_phase = 0u;
+            s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
+        }
+    }
+    if (chg > 0) {
         s_srv.change_seq++;
     }
 }
@@ -1170,22 +1201,45 @@ static void gal_emit_list_rsp(uint16_t req_id, uint8_t slot, uint16_t limit, uin
     gal_wr_u32le(body + 8u, count);
 
     uint32_t pos = 12u;
-    for (uint32_t i = 0u; i < count; ++i) {
-        uint32_t idx = start + i;
-        const GalItem *it = 0;
-        if (slot == GAL_SLOT_SD1) {
-            it = gal_store_live_at(&s_store, 0u, idx);
-        } else if (slot == GAL_SLOT_SD2) {
-            it = gal_store_live_at(&s_store, 1u, idx);
-        } else {
-            if (idx < n0)
-                it = gal_store_live_at(&s_store, 0u, idx);
-            else
-                it = gal_store_live_at(&s_store, 1u, idx - n0);
+    /* P2-8: Single linear forward cursor per slot — O(N) per page instead of O(count * N) */
+    uint32_t cur_slot = 0u, raw_idx = 0u, live_seen = 0u;
+    uint32_t target_start = start;
+    if (slot == GAL_SLOT_SD2) {
+        cur_slot = 1u;
+    } else if (slot == GAL_SLOT_ALL && start >= n0) {
+        cur_slot = 1u;
+        target_start = start - n0;
+    }
+    /* Advance to target_start in current slot */
+    while (cur_slot < 2u) {
+        const GalSlotCache *sc = &s_store.slots[cur_slot];
+        while (sc->items && raw_idx < sc->item_count && live_seen < target_start) {
+            if ((sc->items[raw_idx].flags & GAL_ITEM_F_DELETED) == 0u) live_seen++;
+            raw_idx++;
         }
-        if (!it) break;
+        break;
+    }
+    uint32_t emitted = 0u;
+    while (emitted < count && cur_slot < 2u) {
+        const GalSlotCache *sc = &s_store.slots[cur_slot];
+        if (!sc->items || raw_idx >= sc->item_count) {
+            if (slot == GAL_SLOT_ALL && cur_slot == 0u) {
+                cur_slot = 1u;
+                raw_idx = 0u;
+                continue;
+            }
+            break;
+        }
+        const GalItem *it = &sc->items[raw_idx++];
+        if ((it->flags & GAL_ITEM_F_DELETED) != 0u) continue;
         gal_store_encode_item(&s_store, body + pos, it);
         pos += GAL_LIST_ENTRY_WIRE_SZ;
+        emitted++;
+    }
+    if (emitted != count) {
+        payload_len = 12u + emitted * GAL_LIST_ENTRY_WIRE_SZ;
+        gal_encode_hdr(dst, GAL_RSP_LIST, 0u, req_id, payload_len);
+        gal_wr_u32le(body + 8u, emitted);
     }
     s_srv.tcp_tx_len += GAL_FRAME_HDR_SZ + payload_len;
     gal_tcp_flush();
@@ -1503,8 +1557,6 @@ static void gal_delete_job(void *ctx) {
     if (st != GAL_ST_OK) {
         gal_send_err(s_srv.del_req_id, st);
     } else {
-        /* Refresh baseline signature so our own delete doesn't falsely trigger live-sync rescan */
-        gal_store_capture_baseline_sig(&s_store, s_srv.del_slot);
         uint8_t rsp[GAL_DEL_RSP_WIRE_SZ];
         rsp[0] = GAL_ST_OK;
         rsp[1] = del_mask;
@@ -1634,9 +1686,10 @@ static void gal_drop_client(int close_socket) {
     if (s_srv.scan_wait_kind == GAL_SCAN_WAIT_HELLO || s_srv.scan_wait_kind == GAL_SCAN_WAIT_LIST)
         s_srv.scan_wait_kind = GAL_SCAN_WAIT_NONE;
     s_srv.probe_gen++;
-    s_srv.probe_active = 0u;
-    s_srv.probe_retry  = 0u;
-    s_srv.probe_due_ms = 0u;
+    s_srv.probe_active    = 0u;
+    s_srv.probe_retry     = 0u;
+    s_srv.probe_due_armed = 0u;
+    s_srv.probe_due_ms    = 0u;
     gal_handle_cancel(0u);
     gal_apply_perf(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
@@ -1770,7 +1823,6 @@ static void gal_stop_service(int is_power_off);
 
 static void gal_timer_cb(void *ctx, uint32_t now_ms) {
     (void)ctx;
-    (void)now_ms;
     if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down) || !s_api) return;
     gal_keep_awake_tick();
 
@@ -1800,27 +1852,29 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
                                        (void *)(uintptr_t)s_srv.probe_gen) == 0)
             s_srv.probe_retry = 0u;
     }
-    /* Live-sync shutter debounce + read-only idle DCIM probe (videos & playback deletes) */
+    /* Live-sync shutter debounce (wrap-safe signed delta!) + single-dir idle DCIM probe */
     if (s_srv.conn_id >= 0) {
         uint32_t cur_shot = __atomic_load_n(&s_srv.shot_seq, __ATOMIC_ACQUIRE);
         if (cur_shot != s_srv.last_notified_shot_seq) {
             uint32_t shot_ms = __atomic_load_n(&s_srv.last_shot_ms, __ATOMIC_ACQUIRE);
-            if ((uint32_t)(now_ms - shot_ms) >= GAL_SHOT_SETTLE_MS) {
+            if ((int32_t)(now_ms - shot_ms) >= (int32_t)GAL_SHOT_SETTLE_MS) {
                 s_srv.last_notified_shot_seq = cur_shot;
                 s_srv.change_seq++;
-                s_srv.probe_due_ms = now_ms + GAL_PROBE_AFTER_SHOT_MS;
+                s_srv.probe_due_ms    = now_ms + GAL_PROBE_AFTER_SHOT_MS;
+                s_srv.probe_due_armed = 1u;
             }
         }
         if (!s_srv.scan_active && !s_srv.batch_active && !s_srv.del_active && !s_srv.probe_active &&
             s_srv.strm.mode == GAL_STREAM_IDLE && !s_srv.strm.tx_busy) {
-            int due = (s_srv.probe_due_ms != 0u && (int32_t)(now_ms - s_srv.probe_due_ms) >= 0) ||
-                      ((uint32_t)(now_ms - s_srv.probe_last_ms) >= GAL_PROBE_INTERVAL_MS);
+            int due = (s_srv.probe_due_armed && (int32_t)(now_ms - s_srv.probe_due_ms) >= 0) ||
+                      ((int32_t)(now_ms - s_srv.probe_last_ms) >= (int32_t)GAL_PROBE_INTERVAL_MS);
             if (due) {
-                s_srv.probe_last_ms = now_ms;
-                s_srv.probe_due_ms  = 0u;
+                s_srv.probe_last_ms   = now_ms;
+                s_srv.probe_due_armed = 0u;
+                s_srv.probe_due_ms    = 0u;
                 s_srv.probe_gen++;
-                s_srv.probe_active  = 1u;
-                s_srv.probe_retry   = 0u;
+                s_srv.probe_active    = 1u;
+                s_srv.probe_retry     = 0u;
                 if (!s_api->sched_post_deferred ||
                     s_api->sched_post_deferred(0u, S5_SCHED_PRIO_LOW, gal_probe_job,
                                                (void *)(uintptr_t)s_srv.probe_gen) != 0) {
@@ -1955,11 +2009,17 @@ static void gal_stop_service(int is_power_off) {
     s_srv.scan_retry         = 0u;
     s_srv.del_active         = 0u;
     s_srv.del_retry          = 0u;
-    s_srv.probe_active       = 0u;
-    s_srv.probe_retry        = 0u;
-    s_srv.probe_due_ms       = 0u;
-    s_srv.scan_wait_kind     = GAL_SCAN_WAIT_NONE;
-    s_srv.ui_rescan_deferred = 0u;
+    s_srv.probe_active           = 0u;
+    s_srv.probe_retry            = 0u;
+    s_srv.probe_due_armed        = 0u;
+    s_srv.probe_due_ms           = 0u;
+    s_srv.probe_last_ms          = 0u;
+    s_srv.probe_slot_next        = 0u;
+    s_srv.probe_dir_idx          = 0u;
+    s_srv.probe_phase            = 0u;
+    s_srv.last_notified_shot_seq = __atomic_load_n(&s_srv.shot_seq, __ATOMIC_ACQUIRE);
+    s_srv.scan_wait_kind         = GAL_SCAN_WAIT_NONE;
+    s_srv.ui_rescan_deferred     = 0u;
 
     /* P0-1: In dram_sleep (POWER_OFF), skip sched_del_timer, photo_unregister & VFS file_close! */
     if (is_power_off) {
