@@ -17,6 +17,7 @@
  * ============================================================================ */
 
 #include <stdint.h>
+#include <stddef.h>
 #include "s5_plugin_abi.h"
 #include "s5_gal_proto.h"
 #include "s5_gal_exif.h"
@@ -60,7 +61,11 @@ typedef struct {
     uint32_t last_scan_ms;
     uint8_t  scanned;
     uint8_t  on_heap;
-    uint8_t  pad[2];
+    uint8_t  quick_sig_valid;
+    uint8_t  pad;
+    uint32_t quick_sig;
+    uint32_t quick_files;
+    uint32_t quick_dir_cnt;
     char     dirs[GAL_STORE_MAX_DIRS][16];
 } GalSlotCache;
 
@@ -196,8 +201,12 @@ static void gal_store_free_ex(GalStore *st, int call_heap_free) {
         sc->item_count   = 0u;
         sc->dir_count    = 0u;
         sc->last_scan_ms = 0u;
-        sc->scanned      = 0u;
-        sc->on_heap      = 0u;
+        sc->scanned         = 0u;
+        sc->on_heap         = 0u;
+        sc->quick_sig_valid = 0u;
+        sc->quick_sig       = 0u;
+        sc->quick_files     = 0u;
+        sc->quick_dir_cnt   = 0u;
     }
     if (call_heap_free && st->api && st->api->heap_free) {
         if (st->io_scratch) st->api->heap_free(st->io_scratch);
@@ -303,6 +312,8 @@ static int gal_store_file_cb(const S5DirEntry *e, void *ctx) {
                     it->has_raw  = 1u;
                     it->raw_size = (uint32_t)e->size;
                 }
+                if (e->attr & S5_DIR_ATTR_RDONLY)
+                    it->flags |= GAL_ITEM_F_PROTECTED;
                 if (it->year < 2000u && e->year >= 2000u && e->year <= 2099u) {
                     it->year = e->year; it->month = (uint8_t)e->month; it->day = (uint8_t)e->day;
                     it->hour = (uint8_t)e->hour; it->minute = (uint8_t)e->minute; it->second = (uint8_t)e->second;
@@ -321,7 +332,8 @@ static int gal_store_file_cb(const S5DirEntry *e, void *ctx) {
     it->dir_idx    = st->scan_dir_idx;
     it->has_jpg    = (uint8_t)is_still;
     it->has_raw    = (uint8_t)is_rw2;
-    it->flags      = is_hsp ? GAL_ITEM_F_HSP : 0u;
+    it->flags      = (uint8_t)((is_hsp ? GAL_ITEM_F_HSP : 0u) |
+                               ((e->attr & S5_DIR_ATTR_RDONLY) ? GAL_ITEM_F_PROTECTED : 0u));
     it->pad[0] = it->pad[1] = it->pad[2] = 0u;
     it->jpg_size   = (is_still || is_mp4 || is_mov) ? (uint32_t)e->size : 0u;
     it->raw_size   = is_rw2 ? (uint32_t)e->size : 0u;
@@ -486,6 +498,208 @@ static void gal_store_scan_slot(GalStore *st, uint8_t slot, int force) {
     }
 }
 
+/* ============================================================================
+ * Read-Only DCIM Quick Change Probe (Never mutates items[] or obj_ids!)
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t dir_cnt;
+    uint32_t files;
+    uint32_t sig;
+    char     max_dir[16];
+} GalProbeCtx;
+
+static int gal_sig_is_media(const char *name) {
+    uint32_t n = 0u;
+    while (name[n]) n++;
+    if (n < 5u || name[n - 4u] != '.') return 0;
+    char c1 = gal_st_upper(name[n - 3u]);
+    char c2 = gal_st_upper(name[n - 2u]);
+    char c3 = gal_st_upper(name[n - 1u]);
+    return ((c1 == 'J' && c2 == 'P' && c3 == 'G') ||
+            (c1 == 'H' && c2 == 'S' && c3 == 'P') ||
+            (c1 == 'R' && c2 == 'W' && c3 == '2') ||
+            (c1 == 'M' && c2 == 'P' && c3 == '4') ||
+            (c1 == 'M' && c2 == 'O' && c3 == 'V')) ? 1 : 0;
+}
+
+static uint32_t gal_sig_mix_u32(uint32_t h, uint32_t v) {
+    h ^= (v & 0xFFu);         h *= 16777619u;
+    h ^= ((v >> 8) & 0xFFu);  h *= 16777619u;
+    h ^= ((v >> 16) & 0xFFu); h *= 16777619u;
+    h ^= ((v >> 24) & 0xFFu); h *= 16777619u;
+    return h;
+}
+
+static uint32_t gal_sig_mix_entry(uint32_t sig, const S5DirEntry *e) {
+    for (uint32_t i = 0u; e->name[i]; ++i) {
+        sig ^= (uint8_t)gal_st_upper(e->name[i]);
+        sig *= 16777619u;
+    }
+    sig = gal_sig_mix_u32(sig, (uint32_t)e->size);
+    uint32_t dt = ((uint32_t)e->year << 16) | ((uint32_t)e->month << 8) | (uint32_t)e->day;
+    uint32_t tm = ((uint32_t)e->hour << 16) | ((uint32_t)e->minute << 8) | (uint32_t)e->second;
+    sig = gal_sig_mix_u32(sig, dt);
+    sig = gal_sig_mix_u32(sig, tm);
+    return sig;
+}
+
+static int gal_probe_sub_cb(const S5DirEntry *e, void *ctx) {
+    GalProbeCtx *pc = (GalProbeCtx *)ctx;
+    if (!e || !pc || (e->attr & S5_DIR_ATTR_DIR) || e->size == 0u || e->size > 0xFFFFFFFFULL)
+        return 1;
+    if (!gal_sig_is_media(e->name)) return 1;
+    pc->files++;
+    pc->sig = gal_sig_mix_entry(pc->sig, e);
+    return 1;
+}
+
+static int gal_probe_root_cb(const S5DirEntry *e, void *ctx) {
+    GalProbeCtx *pc = (GalProbeCtx *)ctx;
+    if (!e || !pc || e->name[0] == '.') return 1;
+    if (e->attr & S5_DIR_ATTR_DIR) {
+        pc->dir_cnt++;
+        if (pc->max_dir[0] == '\0' || gal_st_strcmp_ci(e->name, pc->max_dir) > 0) {
+            uint32_t i = 0u;
+            while (e->name[i] && i < 15u) { pc->max_dir[i] = e->name[i]; i++; }
+            pc->max_dir[i] = '\0';
+        }
+        return 1;
+    }
+    return gal_probe_sub_cb(e, pc);
+}
+
+static int gal_store_probe_slot_sig(GalStore *st, uint8_t slot,
+                                    uint32_t *out_dir_cnt, uint32_t *out_files, uint32_t *out_sig) {
+    if (!st || !st->api || !st->api->dir_list) return -1;
+    slot = (slot == 1u) ? 1u : 0u;
+    GalProbeCtx pc;
+    pc.dir_cnt = 0u;
+    pc.files   = 0u;
+    pc.sig     = 2166136261u;
+    pc.max_dir[0] = '\0';
+
+    char root[12];
+    root[0] = (slot == 1u) ? 'B' : 'A';
+    root[1] = ':'; root[2] = '\\';
+    root[3] = 'D'; root[4] = 'C'; root[5] = 'I'; root[6] = 'M';
+    root[7] = '\0';
+
+    if (st->api->dir_list(root, gal_probe_root_cb, &pc) < 0) {
+        /* Card absent or unreadable: report empty signature consistently */
+        if (out_dir_cnt) *out_dir_cnt = 0u;
+        if (out_files)   *out_files   = 0u;
+        if (out_sig)     *out_sig     = 0u;
+        return 0;
+    }
+    if (pc.max_dir[0] != '\0') {
+        char sub[32];
+        uint32_t p = 0u;
+        sub[p++] = (slot == 1u) ? 'B' : 'A';
+        sub[p++] = ':'; sub[p++] = '\\';
+        sub[p++] = 'D'; sub[p++] = 'C'; sub[p++] = 'I'; sub[p++] = 'M';
+        sub[p++] = '\\';
+        for (uint32_t i = 0u; pc.max_dir[i] && p + 1u < sizeof(sub); ++i)
+            sub[p++] = pc.max_dir[i];
+        sub[p] = '\0';
+        (void)st->api->dir_list(sub, gal_probe_sub_cb, &pc);
+    }
+    if (out_dir_cnt) *out_dir_cnt = pc.dir_cnt;
+    if (out_files)   *out_files   = pc.files;
+    if (out_sig)     *out_sig     = pc.sig;
+    return 0;
+}
+
+static void gal_store_capture_baseline_sig(GalStore *st, uint8_t slot) {
+    if (!st) return;
+    slot = (slot == 1u) ? 1u : 0u;
+    GalSlotCache *sc = &st->slots[slot];
+    uint32_t dc = 0u, fc = 0u, sig = 0u;
+    if (gal_store_probe_slot_sig(st, slot, &dc, &fc, &sig) == 0) {
+        sc->quick_dir_cnt   = dc;
+        sc->quick_files     = fc;
+        sc->quick_sig       = sig;
+        sc->quick_sig_valid = 1u;
+    }
+}
+
+static int gal_store_check_slot_changed(GalStore *st, uint8_t slot) {
+    if (!st) return 0;
+    slot = (slot == 1u) ? 1u : 0u;
+    GalSlotCache *sc = &st->slots[slot];
+    uint32_t dc = 0u, fc = 0u, sig = 0u;
+    if (gal_store_probe_slot_sig(st, slot, &dc, &fc, &sig) != 0) return 0;
+    if (!sc->quick_sig_valid) {
+        sc->quick_dir_cnt   = dc;
+        sc->quick_files     = fc;
+        sc->quick_sig       = sig;
+        sc->quick_sig_valid = 1u;
+        return 0;
+    }
+    if (dc != sc->quick_dir_cnt || fc != sc->quick_files || sig != sc->quick_sig) {
+        sc->quick_dir_cnt = dc;
+        sc->quick_files   = fc;
+        sc->quick_sig     = sig;
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t gal_store_live_count(const GalStore *st, uint8_t slot) {
+    if (!st) return 0u;
+    const GalSlotCache *sc = &st->slots[slot & 1u];
+    if (!sc->items) return 0u;
+    uint32_t live = 0u;
+    for (uint32_t i = 0u; i < sc->item_count; ++i) {
+        if ((sc->items[i].flags & GAL_ITEM_F_DELETED) == 0u) live++;
+    }
+    return live;
+}
+
+static const GalItem *gal_store_live_at(const GalStore *st, uint8_t slot, uint32_t live_idx) {
+    if (!st) return 0;
+    const GalSlotCache *sc = &st->slots[slot & 1u];
+    if (!sc->items) return 0;
+    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < sc->item_count; ++i) {
+        if ((sc->items[i].flags & GAL_ITEM_F_DELETED) != 0u) continue;
+        if (seen == live_idx) return &sc->items[i];
+        seen++;
+    }
+    return 0;
+}
+
+static void gal_store_evict_obj(GalStore *st, uint32_t obj_id) {
+    if (!st || obj_id == 0u) return;
+    if (st->thumb_hdrs) {
+        for (uint32_t i = 0u; i < st->thumb_cap; ++i) {
+            if (st->thumb_hdrs[i].obj_id == obj_id) {
+                st->thumb_hdrs[i].obj_id  = 0u;
+                st->thumb_hdrs[i].len     = 0u;
+                st->thumb_hdrs[i].lru_seq = 0u;
+            }
+        }
+    }
+    if (st->meta_slots) {
+        for (uint32_t i = 0u; i < GAL_META_CACHE_SLOTS; ++i) {
+            if (st->meta_slots[i].obj_id == obj_id) {
+                st->meta_slots[i].obj_id  = 0u;
+                st->meta_slots[i].lru_seq = 0u;
+            }
+        }
+    }
+}
+
+static int gal_st_is_safe_segment(const char *s, int allow_empty) {
+    if (!s || s[0] == '\0') return allow_empty ? 1 : 0;
+    for (uint32_t i = 0u; s[i]; ++i) {
+        char c = s[i];
+        if (c == '/' || c == '\\' || c == ':') return 0;
+        if (c == '.' && s[i + 1u] == '.') return 0;
+    }
+    return 1;
+}
+
 static GalItem *gal_store_find(GalStore *st, uint32_t obj_id) {
     if (!st || obj_id == 0u) return 0;
     uint8_t slot = (obj_id > GAL_STORE_SD2_ID_BASE) ? 1u : 0u;
@@ -493,7 +707,114 @@ static GalItem *gal_store_find(GalStore *st, uint32_t obj_id) {
     GalSlotCache *sc = &st->slots[slot];
     if (!sc->scanned || !sc->items) gal_store_scan_slot(st, slot, 0);
     if (!sc->items || local == 0u || local > sc->item_count) return 0;
-    return &sc->items[local - 1u];
+    GalItem *it = &sc->items[local - 1u];
+    if ((it->flags & GAL_ITEM_F_DELETED) != 0u) return 0;
+    return it;
+}
+
+/* Ultra-safe verified unlink:
+ *   - Requires exact 6-field match (obj_id, slot_idx, media_type, jpg_size, raw_size, dir, stem)
+ *   - Rejects path traversal & read-only/protected camera files (S5_DIR_ATTR_RDONLY)
+ *   - Tombstones deleted item in-place so remaining obj_ids never shift mid-batch! */
+static uint8_t gal_store_delete_verified(GalStore *st,
+                                         uint32_t obj_id,
+                                         uint8_t slot_idx,
+                                         uint8_t delete_mask,
+                                         uint8_t media_type,
+                                         uint32_t exp_jpg_sz,
+                                         uint32_t exp_raw_sz,
+                                         const char exp_dir[9],
+                                         const char exp_stem[17],
+                                         uint8_t *out_deleted_mask,
+                                         uint8_t *out_rem_media) {
+    if (out_deleted_mask) *out_deleted_mask = 0u;
+    if (out_rem_media)    *out_rem_media    = 0u;
+    if (!st || !st->api ||
+        st->api->struct_size < (uint32_t)(offsetof(S5CoreApi, file_unlink) + sizeof(st->api->file_unlink)) ||
+        !st->api->file_unlink) {
+        return GAL_ST_ERR_UNSUP;
+    }
+    if (delete_mask == 0u || (delete_mask & (uint8_t)~(GAL_DEL_MASK_JPG | GAL_DEL_MASK_RAW)) != 0u)
+        return GAL_ST_ERR_INVAL;
+    if (!gal_st_is_safe_segment(exp_dir, 1) || !gal_st_is_safe_segment(exp_stem, 0))
+        return GAL_ST_ERR_INVAL;
+
+    GalItem *it = gal_store_find(st, obj_id);
+    if (!it) return GAL_ST_ERR_NOT_FOUND;
+
+    const char *actual_dir = "";
+    if (it->dir_idx != 0xFFu && it->dir_idx < st->slots[it->slot_idx & 1u].dir_count)
+        actual_dir = st->slots[it->slot_idx & 1u].dirs[it->dir_idx];
+
+    /* Strict 6-field identity check — refuse on ANY discrepancy */
+    if (it->slot_idx != slot_idx ||
+        it->media_type != media_type ||
+        it->jpg_size != exp_jpg_sz ||
+        it->raw_size != exp_raw_sz ||
+        !gal_st_streq_ci(it->base, exp_stem) ||
+        !gal_st_streq_ci(actual_dir, exp_dir)) {
+        return GAL_ST_ERR_NOT_FOUND;
+    }
+
+    if ((it->flags & GAL_ITEM_F_PROTECTED) != 0u)
+        return GAL_ST_ERR_PROTECTED;
+
+    uint8_t deleted = 0u;
+    uint8_t rem_media = it->media_type;
+    int is_vid = (it->media_type == GAL_MEDIA_MP4 || it->media_type == GAL_MEDIA_MOV);
+    char path[56];
+
+    if (is_vid) {
+        gal_store_build_path(st, path, it, 0);
+        if ((path[0] == 'A' || path[0] == 'B') && path[1] == ':' && path[2] == '\\' &&
+            path[3] == 'D' && path[4] == 'C' && path[5] == 'I' && path[6] == 'M' && path[7] == '\\') {
+            if (st->api->file_unlink(path) == 0) {
+                deleted |= GAL_DEL_MASK_JPG;
+                it->jpg_size = 0u;
+                it->has_jpg  = 0u;
+                it->has_raw  = 0u;
+                it->flags   |= GAL_ITEM_F_DELETED;
+                rem_media    = 0u;
+            }
+        }
+    } else {
+        if ((delete_mask & GAL_DEL_MASK_JPG) && it->has_jpg) {
+            gal_store_build_path(st, path, it, 0);
+            if ((path[0] == 'A' || path[0] == 'B') && path[1] == ':' && path[2] == '\\' &&
+                path[3] == 'D' && path[4] == 'C' && path[5] == 'I' && path[6] == 'M' && path[7] == '\\') {
+                if (st->api->file_unlink(path) == 0) {
+                    deleted |= GAL_DEL_MASK_JPG;
+                    it->has_jpg  = 0u;
+                    it->jpg_size = 0u;
+                    it->flags   &= (uint8_t)~GAL_ITEM_F_HSP;
+                }
+            }
+        }
+        if ((delete_mask & GAL_DEL_MASK_RAW) && it->has_raw) {
+            gal_store_build_path(st, path, it, 1);
+            if ((path[0] == 'A' || path[0] == 'B') && path[1] == ':' && path[2] == '\\' &&
+                path[3] == 'D' && path[4] == 'C' && path[5] == 'I' && path[6] == 'M' && path[7] == '\\') {
+                if (st->api->file_unlink(path) == 0) {
+                    deleted |= GAL_DEL_MASK_RAW;
+                    it->has_raw  = 0u;
+                    it->raw_size = 0u;
+                }
+            }
+        }
+        if (!it->has_jpg && !it->has_raw) {
+            it->flags |= GAL_ITEM_F_DELETED;
+            rem_media  = 0u;
+        } else {
+            it->media_type = it->has_raw ? GAL_MEDIA_RAW : GAL_MEDIA_JPG;
+            rem_media      = it->media_type;
+        }
+    }
+
+    if (deleted == 0u) return GAL_ST_ERR_IO;
+    gal_store_evict_obj(st, obj_id);
+    if (out_deleted_mask) *out_deleted_mask = deleted;
+    if (out_rem_media)    *out_rem_media    = rem_media;
+    return GAL_ST_OK;
 }
 
 static void gal_store_encode_item(const GalStore *st, uint8_t dst[GAL_LIST_ENTRY_WIRE_SZ], const GalItem *it) {

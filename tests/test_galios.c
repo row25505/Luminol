@@ -265,6 +265,12 @@ static int      s_mock_net_refcnt = 0;
 static int      s_mock_budp_closed_calls = 0;
 static int      s_mock_budp_drain_on_poll = 0;
 static int      s_mock_tcp_closed_last = -1;
+static int      s_mock_unlink_cnt = 0;
+static char     s_mock_unlinked[8][64];
+static S5PhotoEffectSpec s_mock_photo_spec;
+static int      s_mock_photo_reg_cnt = 0;
+static int      s_mock_photo_unreg_cnt = 0;
+static int      s_mock_add_mp4_to_dir = 0;
 
 typedef struct {
     s5_sched_job_cb cb;
@@ -354,6 +360,26 @@ static int mock_file_seek(uint32_t fd, int32_t off, uint32_t whence) {
     (void)fd; (void)whence;
     if (off < 0 || (uint32_t)off > s_mock_jpg_len) return -1;
     s_mock_fpos = (uint32_t)off;
+    return 0;
+}
+static S5PhotoHandle mock_photo_register(const S5PhotoEffectSpec *spec) {
+    if (!spec) return S5_PHOTO_INVALID_HANDLE;
+    s_mock_photo_spec = *spec;
+    s_mock_photo_reg_cnt++;
+    return 1;
+}
+static int mock_photo_unregister(S5PhotoHandle h) {
+    (void)h;
+    s_mock_photo_unreg_cnt++;
+    return 0;
+}
+static int mock_file_unlink(const char *path) {
+    if (!path) return -1;
+    if (s_mock_unlink_cnt < 8) {
+        strncpy(s_mock_unlinked[s_mock_unlink_cnt], path, 63);
+        s_mock_unlinked[s_mock_unlink_cnt][63] = '\0';
+    }
+    s_mock_unlink_cnt++;
     return 0;
 }
 static void mock_file_close(uint32_t fd) { (void)fd; s_mock_file_close_cnt++; }
@@ -449,6 +475,7 @@ static int mock_kv_set_i32(S5KvHandle h, const char *k, int32_t v) {
 
 static void setup_plugin_api(void) {
     memset(&s_api_store, 0, sizeof(s_api_store));
+    s_api_store.struct_size         = (uint32_t)sizeof(s_api_store);
     s_api_store.heap_alloc          = mock_alloc;
     s_api_store.heap_free           = mock_free;
     s_api_store.tick_ms             = mock_tick_ms;
@@ -458,6 +485,9 @@ static void setup_plugin_api(void) {
     s_api_store.file_read           = mock_file_read;
     s_api_store.file_seek           = mock_file_seek;
     s_api_store.file_close          = mock_file_close;
+    s_api_store.file_unlink         = mock_file_unlink;
+    s_api_store.photo_register      = mock_photo_register;
+    s_api_store.photo_unregister    = mock_photo_unregister;
     s_api_store.sched_add_timer     = mock_sched_add_timer;
     s_api_store.sched_del_timer     = mock_sched_del_timer;
     s_api_store.sched_post_deferred = mock_sched_post_deferred;
@@ -487,6 +517,7 @@ static void setup_plugin_api(void) {
     s_ap_en = 0;
     gal_store_u8(&s_running, 0u);
     gal_store_u8(&s_tearing_down, 0u);
+    s_photo_h    = S5_PHOTO_INVALID_HANDLE;
     s_timer = S5_SCHED_INVALID_HANDLE;
     memset(&s_store, 0, sizeof(s_store));
     memset(&s_srv, 0, sizeof(s_srv));
@@ -677,10 +708,248 @@ static void test_plugin_runtime_and_security(void) {
     printf("[PASS] 3. Full galios.c runtime: OOM rollback, AP creds, kick guard, sliced scan, BUDP DMA drain, P0-5 TCP exactness & P0-1 POWER_OFF\n");
 }
 
+static int mock_dir_list_delete_suite(const char *path, s5_dir_cb cb, void *ctx) {
+    S5DirEntry e;
+    memset(&e, 0, sizeof(e));
+    if (strcmp(path, "A:\\DCIM") == 0) {
+        strcpy(e.name, "100_PANA"); e.attr = S5_DIR_ATTR_DIR; cb(&e, ctx);
+        return 0;
+    }
+    if (strcmp(path, "A:\\DCIM\\100_PANA") == 0) {
+        /* Item 1 (newest): RAW+JPG normal */
+        strcpy(e.name, "P1000003.JPG"); e.size = 10000u; e.attr = 0u;
+        e.year = 2026; e.month = 12; e.day = 27; e.hour = 10; e.minute = 0; e.second = 3;
+        cb(&e, ctx);
+        strcpy(e.name, "P1000003.RW2"); e.size = 38000u; e.attr = 0u;
+        cb(&e, ctx);
+        /* Item 2: Protected read-only JPG */
+        strcpy(e.name, "P1000002.JPG"); e.size = 20000u; e.attr = S5_DIR_ATTR_RDONLY;
+        e.year = 2026; e.month = 12; e.day = 27; e.hour = 10; e.minute = 0; e.second = 2;
+        cb(&e, ctx);
+        /* Item 3 (oldest): Normal JPG */
+        strcpy(e.name, "P1000001.JPG"); e.size = 30000u; e.attr = 0u;
+        e.year = 2026; e.month = 12; e.day = 27; e.hour = 10; e.minute = 0; e.second = 1;
+        cb(&e, ctx);
+        if (s_mock_add_mp4_to_dir) {
+            strcpy(e.name, "P1000004.MP4"); e.size = 5000000u; e.attr = 0u;
+            e.year = 2026; e.month = 12; e.day = 27; e.hour = 10; e.minute = 1; e.second = 0;
+            cb(&e, ctx);
+        }
+        return 0;
+    }
+    return -1;
+}
+
+static void build_del_req(uint8_t req[GAL_DEL_REQ_WIRE_SZ], uint32_t obj_id, uint8_t slot,
+                          uint8_t mask, uint8_t mtype, uint32_t jsz, uint32_t rsz,
+                          const char *dir, const char *stem) {
+    memset(req, 0, GAL_DEL_REQ_WIRE_SZ);
+    put32le(req + 0u, obj_id);
+    req[4] = slot;
+    req[5] = mask;
+    req[6] = mtype;
+    put32le(req + 8u, jsz);
+    put32le(req + 12u, rsz);
+    strncpy((char *)(req + 16u), dir, 8u);
+    strncpy((char *)(req + 24u), stem, 16u);
+}
+
+static void test_safe_delete(void) {
+    uint8_t ft = 0, ff = 0; uint16_t fr = 0; uint32_t fl = 0;
+    uint8_t hello_req[8];
+    put16le(hello_req, GAL_PROTO_VERSION); put16le(hello_req + 2u, 0u); put32le(hello_req + 4u, 0u);
+
+    /* 1. Without file_unlink: GAL_CAP_DELETE must be absent & CMD_DELETE returns UNSUP */
+    mock_reset_all();
+    setup_plugin_api();
+    s_api_store.file_unlink = 0;
+    s_api_store.dir_list = mock_dir_list_delete_suite;
+    assert(gal_start_service(0) == 0);
+    on_tcp_accept(0, 10, 201, 0x0A01A8C0u, 41000u);
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(201, GAL_CMD_HELLO, 1u, hello_req, sizeof(hello_req));
+    mock_drain_jobs(16);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_HELLO);
+    assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 4u) & GAL_CAP_DELETE) == 0u);
+    uint8_t dreq[GAL_DEL_REQ_WIRE_SZ];
+    build_del_req(dreq, 1u, 0u, GAL_DEL_MASK_JPG, GAL_MEDIA_RAW_JPG, 10000u, 38000u, "100_PANA", "P1000003");
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(201, GAL_CMD_DELETE, 2u, dreq, sizeof(dreq));
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_UNSUP);
+    gal_stop_service(0);
+
+    /* 2. With file_unlink: verify CAP_DELETE, protected reject, identity guards, partial & full tombstone delete */
+    mock_reset_all();
+    setup_plugin_api();
+    s_api_store.dir_list = mock_dir_list_delete_suite;
+    s_mock_unlink_cnt = 0;
+    assert(gal_start_service(0) == 0);
+    on_tcp_accept(0, 10, 202, 0x0A01A8C0u, 41001u);
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(202, GAL_CMD_HELLO, 1u, hello_req, sizeof(hello_req));
+    mock_drain_jobs(16);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_HELLO);
+    assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 4u) & GAL_CAP_DELETE) != 0u);
+    assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) == 3u);
+
+    /* Check GAL_ITEM_F_PROTECTED on item 2 (P1000002) */
+    uint8_t lreq[8] = { GAL_SLOT_ALL, 0u, 10u, 0u, 0u, 0u, 0u, 0u };
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(202, GAL_CMD_LIST, 2u, lreq, sizeof(lreq));
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_LIST);
+    const uint8_t *lbody = s_mock_tx_wire + GAL_FRAME_HDR_SZ;
+    assert(gal_rd_u32le(lbody + 0u) == 3u && gal_rd_u32le(lbody + 8u) == 3u);
+    assert((lbody[12u + 1u * GAL_LIST_ENTRY_WIRE_SZ + 21u] & GAL_ITEM_F_PROTECTED) != 0u);
+
+    /* 2a. Protected file MUST be rejected */
+    build_del_req(dreq, 2u, 0u, GAL_DEL_MASK_JPG, GAL_MEDIA_JPG, 20000u, 0u, "100_PANA", "P1000002");
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(202, GAL_CMD_DELETE, 3u, dreq, sizeof(dreq));
+    mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_PROTECTED);
+    assert(s_mock_unlink_cnt == 0);
+
+    /* 2b. Wrong stem, dir, size, slot, and path traversal MUST all be rejected with 0 unlinks */
+    build_del_req(dreq, 1u, 0u, GAL_DEL_MASK_JPG, GAL_MEDIA_RAW_JPG, 10000u, 38000u, "100_PANA", "P9999999");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 4u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_NOT_FOUND && s_mock_unlink_cnt == 0);
+
+    build_del_req(dreq, 1u, 0u, GAL_DEL_MASK_JPG, GAL_MEDIA_RAW_JPG, 99999u, 38000u, "100_PANA", "P1000003");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 5u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_NOT_FOUND && s_mock_unlink_cnt == 0);
+
+    build_del_req(dreq, 1u, 1u, GAL_DEL_MASK_JPG, GAL_MEDIA_RAW_JPG, 10000u, 38000u, "100_PANA", "P1000003");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 6u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_NOT_FOUND && s_mock_unlink_cnt == 0);
+
+    build_del_req(dreq, 1u, 0u, GAL_DEL_MASK_JPG, GAL_MEDIA_RAW_JPG, 10000u, 38000u, "../DCIM", "P1000003");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 7u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_ERR &&
+           s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_INVAL && s_mock_unlink_cnt == 0);
+
+    /* 2c. Partial delete on RAW+JPG (JPG only -> becomes RAW-only, stays listed!) */
+    build_del_req(dreq, 1u, 0u, GAL_DEL_MASK_JPG, GAL_MEDIA_RAW_JPG, 10000u, 38000u, "100_PANA", "P1000003");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 8u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_DELETE && fl == GAL_DEL_RSP_WIRE_SZ);
+    assert(s_mock_tx_wire[GAL_FRAME_HDR_SZ + 0u] == GAL_ST_OK);
+    assert(s_mock_tx_wire[GAL_FRAME_HDR_SZ + 1u] == GAL_DEL_MASK_JPG);
+    assert(s_mock_tx_wire[GAL_FRAME_HDR_SZ + 2u] == GAL_MEDIA_RAW);
+    assert(s_mock_unlink_cnt == 1 && strcmp(s_mock_unlinked[0], "A:\\DCIM\\100_PANA\\P1000003.JPG") == 0);
+
+    /* 2d. Delete remaining RAW -> tombstones item 1; item 2 & 3 keep stable obj_ids! */
+    build_del_req(dreq, 1u, 0u, GAL_DEL_MASK_RAW, GAL_MEDIA_RAW, 0u, 38000u, "100_PANA", "P1000003");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 9u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_DELETE);
+    assert(s_mock_tx_wire[GAL_FRAME_HDR_SZ + 2u] == 0u);
+    assert(s_mock_unlink_cnt == 2 && strcmp(s_mock_unlinked[1], "A:\\DCIM\\100_PANA\\P1000003.RW2") == 0);
+
+    /* LIST now returns 2 live items with obj_ids 2 and 3 (ZERO shift!) */
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_LIST, 10u, lreq, sizeof(lreq));
+    lbody = s_mock_tx_wire + GAL_FRAME_HDR_SZ;
+    assert(gal_rd_u32le(lbody + 0u) == 2u && gal_rd_u32le(lbody + 8u) == 2u);
+    assert(gal_rd_u32le(lbody + 12u + 0u * GAL_LIST_ENTRY_WIRE_SZ) == 2u);
+    assert(gal_rd_u32le(lbody + 12u + 1u * GAL_LIST_ENTRY_WIRE_SZ) == 3u);
+
+    /* Deleting tombstoned obj_id 1 again returns NOT_FOUND */
+    build_del_req(dreq, 1u, 0u, GAL_DEL_MASK_RAW, GAL_MEDIA_RAW, 0u, 38000u, "100_PANA", "P1000003");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 11u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_NOT_FOUND && s_mock_unlink_cnt == 2);
+
+    /* Deleting normal item 3 succeeds */
+    build_del_req(dreq, 3u, 0u, GAL_DEL_MASK_JPG | GAL_DEL_MASK_RAW, GAL_MEDIA_JPG, 30000u, 0u, "100_PANA", "P1000001");
+    s_mock_tx_wire_len = 0u; send_client_frame(202, GAL_CMD_DELETE, 12u, dreq, sizeof(dreq)); mock_drain_jobs(4);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_DELETE);
+    assert(s_mock_unlink_cnt == 3 && strcmp(s_mock_unlinked[2], "A:\\DCIM\\100_PANA\\P1000001.JPG") == 0);
+    assert(gal_store_live_count(&s_store, 0u) == 1u);
+
+    gal_stop_service(0);
+    printf("[PASS] 4. Safe delete: CAP_DELETE, RDONLY protected guard, 6-field mismatch/traversal reject, partial RAW+JPG & tombstone obj_id stability\n");
+}
+
+static void test_live_sync(void) {
+    uint8_t ft = 0, ff = 0; uint16_t fr = 0; uint32_t fl = 0;
+    uint8_t hello_req[8];
+    put16le(hello_req, GAL_PROTO_VERSION); put16le(hello_req + 2u, 0u); put32le(hello_req + 4u, 0u);
+
+    mock_reset_all();
+    setup_plugin_api();
+    memset(&s_mock_photo_spec, 0, sizeof(s_mock_photo_spec));
+    s_mock_photo_reg_cnt = 0;
+    s_mock_photo_unreg_cnt = 0;
+    s_mock_add_mp4_to_dir = 0;
+    s_api_store.dir_list = mock_dir_list_delete_suite;
+
+    assert(gal_start_service(0) == 0);
+    assert(s_mock_photo_reg_cnt == 1);
+    assert(s_mock_photo_spec.process == 0);
+    assert((s_mock_photo_spec.flags & S5_PHOTO_FLAG_NO_DAG_SERIAL) != 0u);
+    assert(s_mock_photo_spec.on_exif != 0);
+
+    on_tcp_accept(0, 10, 301, 0x0A01A8C0u, 42000u);
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(301, GAL_CMD_HELLO, 1u, hello_req, sizeof(hello_req));
+    mock_drain_jobs(16);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_HELLO);
+    assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 4u) & GAL_CAP_LIVE_SYNC) != 0u);
+    assert(s_store.slots[0].quick_sig_valid == 1u);
+
+    /* Initial poll status: change_seq=0, flags=0 */
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(301, GAL_CMD_POLL_STATUS, 2u, 0, 0u);
+    assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_STATUS && fl == GAL_STATUS_RSP_WIRE_SZ);
+    assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 0u) == 0u);
+    assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 4u) == 3u);
+    assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) == 0u);
+
+    /* Shutter fires: on_exif leaves out_note empty, reports SHOT_SETTLING before 900ms */
+    char note[S5_PHOTO_EXIF_NOTE_MAX]; note[0] = 'X'; note[1] = '\0';
+    s_mock_photo_spec.on_exif(s_mock_photo_spec.ctx, note, sizeof(note));
+    assert(note[0] == '\0');
+    s_mock_tick_ms += 400u;
+    gal_timer_cb(0, s_mock_tick_ms);
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(301, GAL_CMD_POLL_STATUS, 3u, 0, 0u);
+    assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 0u) == 0u);
+    assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) & GAL_STAT_F_SHOT_SETTLING) != 0u);
+
+    /* Advance past 900ms burst settle window -> change_seq bumps to 1, SHOT_SETTLING clears! */
+    s_mock_tick_ms += 600u;
+    gal_timer_cb(0, s_mock_tick_ms);
+    s_mock_tx_wire_len = 0u;
+    send_client_frame(301, GAL_CMD_POLL_STATUS, 4u, 0, 0u);
+    assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 0u) == 1u);
+    assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) & GAL_STAT_F_SHOT_SETTLING) == 0u);
+
+    /* New video appears with NO on_exif -> read-only idle probe bumps change_seq to 2 without mutating items[]! */
+    s_mock_add_mp4_to_dir = 1;
+    s_mock_tick_ms += 6500u;
+    gal_timer_cb(0, s_mock_tick_ms);
+    mock_drain_jobs(8);
+    assert(s_srv.change_seq == 2u);
+    assert(s_store.slots[0].item_count == 3u); /* Read-only: zero obj_id shift! */
+
+    /* Normal stop unregisters observer; POWER_OFF skips unregister (P0-1) */
+    gal_stop_service(0);
+    assert(s_mock_photo_unreg_cnt == 1);
+    s_photo_h = 1;
+    gal_on_deinit(0, S5_DEINIT_POWER_OFF);
+    assert(s_mock_photo_unreg_cnt == 1 && s_photo_h == S5_PHOTO_INVALID_HANDLE);
+
+    s_mock_add_mp4_to_dir = 0;
+    printf("[PASS] 5. Live sync: zero-overhead on_exif observer, 900ms burst debounce, read-only idle probe & POWER_OFF guard\n");
+}
+
 int main(void) {
     test_proto_and_exif();
     test_rw2_and_fuzz();
     test_plugin_runtime_and_security();
+    test_safe_delete();
+    test_live_sync();
     printf("ALL GALIOS HOST TESTS PASSED!\n");
     return 0;
 }

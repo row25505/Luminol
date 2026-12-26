@@ -44,6 +44,8 @@
 #define GAL_CMD_CANCEL             0x07u
 #define GAL_CMD_SET_PERF           0x08u
 #define GAL_CMD_PING               0x09u
+#define GAL_CMD_DELETE             0x0Au
+#define GAL_CMD_POLL_STATUS        0x0Bu
 
 /* Response / Event types (Camera -> iOS) */
 #define GAL_RSP_HELLO              0x81u
@@ -55,6 +57,8 @@
 #define GAL_EVT_TCP_CHUNK          0x87u /* TCP fallback data chunk */
 #define GAL_RSP_PERF               0x88u
 #define GAL_RSP_PONG               0x89u
+#define GAL_RSP_DELETE             0x8Au
+#define GAL_RSP_STATUS             0x8Bu
 #define GAL_RSP_ERR                0xFFu
 
 /* Status codes */
@@ -66,6 +70,7 @@
 #define GAL_ST_ERR_OOM             5u
 #define GAL_ST_ERR_CANCELLED       6u
 #define GAL_ST_ERR_UNSUP           7u
+#define GAL_ST_ERR_PROTECTED       8u /* Refused: file is read-only / locked on camera */
 
 /* HELLO capability flags */
 #define GAL_CAP_BUDP               (1u << 0)
@@ -74,6 +79,8 @@
 #define GAL_CAP_SD2                (1u << 3)
 #define GAL_CAP_RW2_PREVIEW        (1u << 4)
 #define GAL_CAP_EXIF_GPS           (1u << 5)
+#define GAL_CAP_DELETE             (1u << 6)
+#define GAL_CAP_LIVE_SYNC          (1u << 7)
 
 /* HELLO request flags (Client -> Camera) */
 #define GAL_CLI_F_USE_BUDP         (1u << 0)
@@ -99,6 +106,12 @@
 /* Media item flags */
 #define GAL_ITEM_F_HSP             (1u << 0)
 #define GAL_ITEM_F_HAS_GPS         (1u << 1) /* Set if cached metadata already confirmed GPS */
+#define GAL_ITEM_F_PROTECTED       (1u << 2) /* Set if FAT/exFAT S5_DIR_ATTR_RDONLY (locked) */
+#define GAL_ITEM_F_DELETED         (1u << 7) /* Internal tombstone (never emitted on wire) */
+
+/* Safe delete request mask bits (CMD_DELETE) */
+#define GAL_DEL_MASK_JPG           (1u << 0) /* Delete .JPG/.HSP or video (.MP4/.MOV) */
+#define GAL_DEL_MASK_RAW           (1u << 1) /* Delete .RW2 */
 
 /* List slot selector */
 #define GAL_SLOT_SD1               0u
@@ -110,6 +123,14 @@
 #define GAL_EXIF_WIRE_SZ           196u
 #define GAL_DISC_REQ_SZ            8u
 #define GAL_DISC_RSP_SZ            48u
+#define GAL_DEL_REQ_WIRE_SZ        44u
+#define GAL_DEL_RSP_WIRE_SZ        8u
+#define GAL_STATUS_RSP_WIRE_SZ     16u
+
+/* Live-sync status flags (RSP_STATUS offset +12) */
+#define GAL_STAT_F_SHOT_SETTLING   (1u << 0)
+#define GAL_STAT_F_SCAN_ACTIVE     (1u << 1)
+#define GAL_STAT_F_BUSY            (1u << 2)
 
 /* EXIF metadata presence bitflags */
 #define GAL_EXIF_F_VALID           (1u << 0)
