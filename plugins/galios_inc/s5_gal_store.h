@@ -479,7 +479,7 @@ static int gal_store_scan_begin(GalStore *st, uint8_t slot, int force) {
     root[3] = 'D'; root[4] = 'C'; root[5] = 'I'; root[6] = 'M';
     root[7] = '\0';
 
-    if (st->api->dir_list(root, gal_store_dcim_dir_cb, st) == 0) {
+    if (st->api->dir_list(root, gal_store_dcim_dir_cb, st) >= 0 && sc->item_count < sc->item_cap) {
         sc->quick_dir_cnt    = sc->dir_count;
         sc->quick_root_sig   = gal_sig_mix_u32(st->scan_cur_sig, st->scan_cur_files);
         sc->quick_root_valid = 1u;
@@ -533,7 +533,9 @@ static int gal_store_scan_step(GalStore *st) {
         sub[p++] = '\\';
         for (uint32_t k = 0u; sc->dirs[d][k] && p + 1u < sizeof(sub); ++k) sub[p++] = sc->dirs[d][k];
         sub[p] = '\0';
-        if (st->api->dir_list(sub, gal_store_file_cb, st) == 0 && d < GAL_STORE_MAX_DIRS) {
+        if (st->api->dir_list(sub, gal_store_file_cb, st) >= 0 &&
+            sc->item_count < sc->item_cap &&
+            d < GAL_STORE_MAX_DIRS) {
             sc->quick_dir_sigs[d]  = gal_sig_mix_u32(st->scan_cur_sig, st->scan_cur_files);
             sc->quick_dir_valid[d] = 1u;
         }

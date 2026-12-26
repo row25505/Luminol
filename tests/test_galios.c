@@ -720,29 +720,30 @@ static int mock_dir_list_delete_suite(const char *path, s5_dir_cb cb, void *ctx)
     memset(&e, 0, sizeof(e));
     if (strcmp(path, "A:\\DCIM") == 0) {
         strcpy(e.name, "100_PANA"); e.attr = S5_DIR_ATTR_DIR; cb(&e, ctx);
-        return 0;
+        return 1; /* Match s5_dir_list(): returns entry count >= 0 */
     }
     if (strcmp(path, "A:\\DCIM\\100_PANA") == 0) {
+        int emitted = 0;
         /* Item 1 (newest): RAW+JPG normal */
         strcpy(e.name, "P1000003.JPG"); e.size = 10000u; e.attr = 0u;
         e.year = 2026; e.month = 12; e.day = 27; e.hour = 10; e.minute = 0; e.second = 3;
-        cb(&e, ctx);
+        cb(&e, ctx); emitted++;
         strcpy(e.name, "P1000003.RW2"); e.size = 38000u; e.attr = 0u;
-        cb(&e, ctx);
+        cb(&e, ctx); emitted++;
         /* Item 2: Protected read-only JPG */
         strcpy(e.name, "P1000002.JPG"); e.size = 20000u; e.attr = S5_DIR_ATTR_RDONLY;
         e.year = 2026; e.month = 12; e.day = 27; e.hour = 10; e.minute = 0; e.second = 2;
-        cb(&e, ctx);
+        cb(&e, ctx); emitted++;
         /* Item 3 (oldest): Normal JPG */
         strcpy(e.name, "P1000001.JPG"); e.size = 30000u; e.attr = 0u;
         e.year = 2026; e.month = 12; e.day = 27; e.hour = 10; e.minute = 0; e.second = 1;
-        cb(&e, ctx);
+        cb(&e, ctx); emitted++;
         if (s_mock_add_mp4_to_dir) {
             strcpy(e.name, "P1000004.MP4"); e.size = 5000000u; e.attr = 0u;
             e.year = 2026; e.month = 12; e.day = 27; e.hour = 10; e.minute = 1; e.second = 0;
-            cb(&e, ctx);
+            cb(&e, ctx); emitted++;
         }
-        return 0;
+        return emitted;
     }
     return -1;
 }
@@ -933,6 +934,7 @@ static void test_live_sync(void) {
     assert(gal_decode_hdr(s_mock_tx_wire, &ft, &ff, &fr, &fl) && ft == GAL_RSP_HELLO);
     assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 4u) & GAL_CAP_LIVE_SYNC) != 0u);
     assert(s_store.slots[0].quick_sig_valid == 1u);
+    assert(s_store.slots[0].quick_root_valid == 1u && s_store.slots[0].quick_dir_valid[0] == 1u);
 
     /* Initial poll status: change_seq=0, flags=0 */
     s_mock_tx_wire_len = 0u;
