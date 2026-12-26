@@ -56,8 +56,8 @@ void *memset(void *dst, int c, size_t n) {
 #define GAL_ACTIVE_PROTECT_MS    10000u /* Reject cross-IP takeover while active client < 10s */
 #define GAL_BUDP_DRAIN_MAX_MS    500u   /* Bounded drain wait before freeing DMA slabs */
 #define GAL_SHOT_SETTLE_MS       900u   /* Debounce burst shots before notifying iOS */
-#define GAL_PROBE_AFTER_SHOT_MS  2000u  /* Follow-up probe to catch trailing .RW2 flush */
-#define GAL_PROBE_INTERVAL_MS    6000u  /* Read-only idle DCIM probe (videos & playback deletes) */
+#define GAL_PROBE_AFTER_SHOT_MS  1500u  /* Fast post-shot follow-up probes (catches late SD/RW2 flush) */
+#define GAL_PROBE_INTERVAL_MS    2500u  /* Read-only idle DCIM probe (hot newest dir + full round-robin) */
 
 /* ============================================================================
  * Bilingual Translation Table (Prefix: "gal.", sorted ascending, EN + ZH)
@@ -248,10 +248,13 @@ typedef struct {
     uint8_t  probe_active;
     uint8_t  probe_retry;
     uint8_t  probe_due_armed;
+    uint8_t  probe_post_shot_left;
+    uint8_t  probe_parity;    /* 0 = hot newest DCF dir, 1 = full round-robin across root/all dirs */
+    uint8_t  probe_hot_slot;
     uint8_t  probe_slot_next;
     uint8_t  probe_dir_idx;
-    uint8_t  probe_phase; /* 0 = root, 1 = subdir[probe_dir_idx] */
-    uint8_t  pad_p0[2];
+    uint8_t  probe_phase;     /* 0 = root, 1 = subdir[probe_dir_idx] */
+    uint8_t  pad_p0[3];
 
     GalStream strm;
 } GalServer;
@@ -1072,6 +1075,18 @@ static void gal_on_shot_exif(void *ctx, char *out_note, uint32_t cap) {
     (void)__atomic_add_fetch(&s_srv.shot_seq, 1u, __ATOMIC_RELEASE);
 }
 
+static uint8_t gal_pick_hot_slot(void) {
+    int has0 = (s_store.slots[0].scanned && s_store.slots[0].dir_count > 0u) ? 1 : 0;
+    int has1 = (s_store.slots[1].scanned && s_store.slots[1].dir_count > 0u) ? 1 : 0;
+    if (has0 && has1) {
+        uint8_t s = s_srv.probe_hot_slot & 1u;
+        s_srv.probe_hot_slot = (uint8_t)(s ^ 1u);
+        return s;
+    }
+    if (has1 && !has0) return 1u;
+    return 0u;
+}
+
 static void gal_probe_job(void *ctx) {
     uint32_t gen = (uint32_t)(uintptr_t)ctx;
     if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down)) {
@@ -1085,37 +1100,81 @@ static void gal_probe_job(void *ctx) {
     /* Never touch SD bus while any transfer, batch, scan, or delete is active */
     if (s_srv.scan_active || s_srv.batch_active || s_srv.del_active ||
         s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy) {
+        /* Preserve pending post-shot follow-up probes instead of dropping them when busy */
+        if (s_srv.probe_post_shot_left > 0u) {
+            s_srv.probe_due_ms    = gal_now_ms() + 500u;
+            s_srv.probe_due_armed = 1u;
+        }
         return;
     }
 
     /* Strictly ONE dir_list() call per deferred tick (keeps s5_sched <= 4 ms budget).
-     * Alternates root and round-robin DCF subdirs so ALL folders are monitored. */
-    uint8_t slot = s_srv.probe_slot_next & 1u;
-    const GalSlotCache *sc = &s_store.slots[slot];
-    if (!sc->scanned) {
-        s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
-        s_srv.probe_phase = 0u;
-        s_srv.probe_dir_idx = 0u;
-        return;
-    }
-
+     * 1. Post-shot follow-ups target the newest DCF folder first (catches delayed JPG/RW2 flush
+     *    on the very first tick instead of probing DCIM root!), then check DCIM root on the final
+     *    step to catch folder rollover (e.g. 100_PANA -> 101_PANA).
+     * 2. Idle probes alternate: even ticks probe the hot newest DCF folder directly (2.5-5 s
+     *    latency even with 10+ folders or empty SD2), odd ticks advance full round-robin across
+     *    root & all DCF subdirs on both slots (zero blind spots). */
     int chg = -1;
-    if (s_srv.probe_phase == 0u || sc->dir_count == 0u) {
-        chg = gal_store_probe_root_changed(&s_store, slot);
-        if (sc->dir_count > 0u) {
-            s_srv.probe_phase = 1u;
-            s_srv.probe_dir_idx = 0u;
-        } else {
-            s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
-            s_srv.probe_phase = 0u;
+    if (s_srv.probe_post_shot_left > 0u) {
+        uint8_t step = s_srv.probe_post_shot_left--;
+        uint8_t slot = gal_pick_hot_slot();
+        const GalSlotCache *sc = &s_store.slots[slot];
+        if (sc->scanned) {
+            if (step == 1u || sc->dir_count == 0u) {
+                chg = gal_store_probe_root_changed(&s_store, slot);
+            } else {
+                uint32_t newest_dir = (sc->dir_count <= GAL_STORE_MAX_DIRS)
+                                    ? (sc->dir_count - 1u)
+                                    : (GAL_STORE_MAX_DIRS - 1u);
+                chg = gal_store_probe_dir_changed(&s_store, slot, newest_dir);
+            }
+        }
+        if (s_srv.probe_post_shot_left > 0u) {
+            s_srv.probe_due_ms    = gal_now_ms() + GAL_PROBE_AFTER_SHOT_MS;
+            s_srv.probe_due_armed = 1u;
+        }
+    } else if ((s_srv.probe_parity & 1u) == 0u) {
+        s_srv.probe_parity = 1u;
+        uint8_t slot = gal_pick_hot_slot();
+        const GalSlotCache *sc = &s_store.slots[slot];
+        if (sc->scanned) {
+            if (sc->dir_count > 0u) {
+                uint32_t newest_dir = (sc->dir_count <= GAL_STORE_MAX_DIRS)
+                                    ? (sc->dir_count - 1u)
+                                    : (GAL_STORE_MAX_DIRS - 1u);
+                chg = gal_store_probe_dir_changed(&s_store, slot, newest_dir);
+            } else {
+                chg = gal_store_probe_root_changed(&s_store, slot);
+            }
         }
     } else {
-        chg = gal_store_probe_dir_changed(&s_store, slot, s_srv.probe_dir_idx);
-        s_srv.probe_dir_idx++;
-        if (s_srv.probe_dir_idx >= sc->dir_count || s_srv.probe_dir_idx >= GAL_STORE_MAX_DIRS) {
-            s_srv.probe_dir_idx = 0u;
-            s_srv.probe_phase = 0u;
+        s_srv.probe_parity = 0u;
+        uint8_t slot = s_srv.probe_slot_next & 1u;
+        const GalSlotCache *sc = &s_store.slots[slot];
+        if (!sc->scanned) {
             s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
+            s_srv.probe_phase     = 0u;
+            s_srv.probe_dir_idx   = 0u;
+            return;
+        }
+        if (s_srv.probe_phase == 0u || sc->dir_count == 0u) {
+            chg = gal_store_probe_root_changed(&s_store, slot);
+            if (sc->dir_count > 0u) {
+                s_srv.probe_phase   = 1u;
+                s_srv.probe_dir_idx = 0u;
+            } else {
+                s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
+                s_srv.probe_phase     = 0u;
+            }
+        } else {
+            chg = gal_store_probe_dir_changed(&s_store, slot, s_srv.probe_dir_idx);
+            s_srv.probe_dir_idx++;
+            if (s_srv.probe_dir_idx >= sc->dir_count || s_srv.probe_dir_idx >= GAL_STORE_MAX_DIRS) {
+                s_srv.probe_dir_idx   = 0u;
+                s_srv.probe_phase     = 0u;
+                s_srv.probe_slot_next = (uint8_t)(slot ^ 1u);
+            }
         }
     }
     if (chg > 0) {
@@ -1686,10 +1745,13 @@ static void gal_drop_client(int close_socket) {
     if (s_srv.scan_wait_kind == GAL_SCAN_WAIT_HELLO || s_srv.scan_wait_kind == GAL_SCAN_WAIT_LIST)
         s_srv.scan_wait_kind = GAL_SCAN_WAIT_NONE;
     s_srv.probe_gen++;
-    s_srv.probe_active    = 0u;
-    s_srv.probe_retry     = 0u;
-    s_srv.probe_due_armed = 0u;
-    s_srv.probe_due_ms    = 0u;
+    s_srv.probe_active         = 0u;
+    s_srv.probe_retry          = 0u;
+    s_srv.probe_due_armed      = 0u;
+    s_srv.probe_due_ms         = 0u;
+    s_srv.probe_post_shot_left = 0u;
+    s_srv.probe_parity         = 0u;
+    s_srv.probe_hot_slot       = 0u;
     gal_handle_cancel(0u);
     gal_apply_perf(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
@@ -1860,8 +1922,9 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
             if ((int32_t)(now_ms - shot_ms) >= (int32_t)GAL_SHOT_SETTLE_MS) {
                 s_srv.last_notified_shot_seq = cur_shot;
                 s_srv.change_seq++;
-                s_srv.probe_due_ms    = now_ms + GAL_PROBE_AFTER_SHOT_MS;
-                s_srv.probe_due_armed = 1u;
+                s_srv.probe_post_shot_left   = 3u;
+                s_srv.probe_due_ms           = now_ms + GAL_PROBE_AFTER_SHOT_MS;
+                s_srv.probe_due_armed        = 1u;
             }
         }
         if (!s_srv.scan_active && !s_srv.batch_active && !s_srv.del_active && !s_srv.probe_active &&
@@ -2014,6 +2077,9 @@ static void gal_stop_service(int is_power_off) {
     s_srv.probe_due_armed        = 0u;
     s_srv.probe_due_ms           = 0u;
     s_srv.probe_last_ms          = 0u;
+    s_srv.probe_post_shot_left   = 0u;
+    s_srv.probe_parity           = 0u;
+    s_srv.probe_hot_slot         = 0u;
     s_srv.probe_slot_next        = 0u;
     s_srv.probe_dir_idx          = 0u;
     s_srv.probe_phase            = 0u;

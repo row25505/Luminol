@@ -958,31 +958,32 @@ static void test_live_sync(void) {
     assert(gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 0u) == 0u);
     assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) & GAL_STAT_F_SHOT_SETTLING) != 0u);
 
-    /* P2-6: probe_due_ms wrap to 0u at 0xFFFFF830u MUST still arm follow-up probe */
-    s_srv.last_shot_ms = 0xFFFFF830u - 1000u;
-    s_mock_tick_ms = 0xFFFFF830u;
+    /* P2-6: probe_due_ms wrap to 0u at (0x100000000 - GAL_PROBE_AFTER_SHOT_MS) MUST still arm follow-up probes */
+    s_srv.last_shot_ms = (0u - GAL_PROBE_AFTER_SHOT_MS) - 1000u;
+    s_mock_tick_ms     = (0u - GAL_PROBE_AFTER_SHOT_MS);
     gal_timer_cb(0, s_mock_tick_ms);
-    assert(s_srv.change_seq == 1u && s_srv.probe_due_armed == 1u && s_srv.probe_due_ms == 0u);
+    assert(s_srv.change_seq == 1u && s_srv.probe_due_armed == 1u &&
+           s_srv.probe_due_ms == 0u && s_srv.probe_post_shot_left == 3u);
     s_mock_tick_ms = 500u;
     s_srv.probe_last_ms = s_mock_tick_ms;
 
     /* P1-2: Transient S5_ERR_BUSY (-7) during probe MUST NOT poison baseline or bump change_seq! */
     s_mock_dir_busy = 1;
-    s_mock_tick_ms += 6500u;
+    s_mock_tick_ms += GAL_PROBE_INTERVAL_MS + 500u;
     gal_timer_cb(0, s_mock_tick_ms);
     mock_drain_jobs(8);
     assert(s_srv.change_seq == 1u);
     s_mock_dir_busy = 0;
 
-    /* New video appears with NO on_exif -> single-dir round-robin probe detects it cleanly without mutating items[]! */
+    /* New file finishes flushing after shot -> first post-shot probe directly checks hot newest dir (100_PANA)! */
     s_mock_add_mp4_to_dir = 1;
-    s_srv.probe_slot_next = 0u;
-    s_srv.probe_phase = 1u;
-    s_srv.probe_dir_idx = 0u;
-    s_mock_tick_ms += 6500u;
+    s_srv.probe_post_shot_left = 3u;
+    s_srv.probe_due_ms         = s_mock_tick_ms;
+    s_srv.probe_due_armed      = 1u;
     gal_timer_cb(0, s_mock_tick_ms);
     mock_drain_jobs(8);
     assert(s_srv.change_seq == 2u);
+    assert(s_srv.probe_post_shot_left == 2u && s_srv.probe_due_armed == 1u);
     assert(s_store.slots[0].item_count == 3u); /* Read-only: zero obj_id shift! */
 
     /* P1-5: Shot arriving mid-async-scan MUST NOT be swallowed when scan finishes! */
