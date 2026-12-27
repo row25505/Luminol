@@ -268,9 +268,10 @@ static int            (*s_ctx_unreg_svc)(uint32_t fourcc) = 0;
 static S5KvHandle       s_kv         = S5_KV_INVALID_HANDLE;
 static S5SchedHandle    s_timer      = S5_SCHED_INVALID_HANDLE;
 static S5PhotoHandle    s_photo_h    = S5_PHOTO_INVALID_HANDLE;
-static int32_t          s_enable     = 0; /* Default OFF -> zero overhead */
+static int32_t          s_enable     = 0; /* Persisted UI toggle (Default OFF -> zero overhead) */
 static int32_t          s_auto_perf  = 1; /* Auto High-Speed Wi-Fi while connected */
-static int32_t          s_ap_en      = 0; /* Optional standalone 5 GHz AP */
+static int32_t          s_ap_en      = 0; /* Session-only standalone AP (never persisted across boot) */
+static uint8_t          s_remote_en  = 0u; /* Session-only BLE remote start (never mutates s_enable) */
 static uint8_t          s_boot_ready = 0u;
 static uint8_t          s_running    = 0u;
 static uint8_t          s_tearing_down = 0u;
@@ -2028,8 +2029,11 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
         if (s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
     }
     /* Retry deferred AP start once linux_ready is up (never tramples active STA link) */
-    if (has_ns && ns.linux_ready && s_ap_en && !s_srv.ap_started && !ns.wifi_up)
-        gal_apply_ap(1);
+    if (has_ns && ns.linux_ready && s_ap_en && !s_srv.ap_started && !ns.wifi_up) {
+        uint8_t ch = (s_srv.ap_req_channel == 6u) ? 6u : 36u;
+        int ap_rc = gal_apply_ap_ch(1, ch, s_srv.perf_boosted ? 1 : 0);
+        if (ap_rc != 0) s_ap_en = 0; /* Clear on error (BUSY) or external STA active */
+    }
 
     /* While idle with Wi-Fi up, emit a 48B LGLD beacon every 2s so iOS auto-discovers immediately */
     if (has_ns && ns.linux_ready && ns.wifi_up && ns.ipv4_be != 0u &&
@@ -2189,6 +2193,8 @@ static void gal_stop_service(int is_power_off) {
     s_srv.perf_boosted     = 0u;
     s_srv.ap_started       = 0u;
     s_srv.ap_channel       = 0u;
+    s_ap_en                = 0;
+    s_remote_en            = 0u;
     s_srv.rx_len           = 0u;
     s_srv.tcp_tx_len       = 0u;
     s_srv.tcp_tx_off       = 0u;
@@ -2231,16 +2237,22 @@ static void ui_set_en(void *ctx, int32_t v) {
         s_enable = nv;
         return;
     }
-    if (nv == s_enable) return;
     if (nv) {
-        if (gal_start_service(1) == 0) {
-            s_enable = 1;
-            if (s_api->ui_toast) s_api->ui_toast("gal.toast.on", 1500u);
+        if (!gal_load_u8(&s_running)) {
+            if (gal_start_service(1) != 0) return;
         }
+        s_enable    = 1;
+        s_remote_en = 0u;
+        if (s_api->ui_toast) s_api->ui_toast("gal.toast.on", 1500u);
     } else {
-        s_enable = 0;
-        gal_stop_service(0);
-        if (s_api->ui_toast) s_api->ui_toast("gal.toast.off", 1500u);
+        int was_running = gal_load_u8(&s_running) ? 1 : 0;
+        s_enable    = 0;
+        s_remote_en = 0u;
+        s_ap_en     = 0;
+        if (was_running) {
+            gal_stop_service(0);
+            if (s_api->ui_toast) s_api->ui_toast("gal.toast.off", 1500u);
+        }
     }
     if (s_api && s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
     if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
@@ -2256,10 +2268,13 @@ static void ui_set_perf(void *ctx, int32_t v) {
 
 static void ui_set_ap(void *ctx, int32_t v) {
     (void)ctx;
+    if (!s_boot_ready) return; /* Session-only: never restore AP from boot KV */
     s_ap_en = v ? 1 : 0;
-    if (!s_boot_ready) return;
-    if (gal_load_u8(&s_running)) gal_apply_ap(s_ap_en);
-    if (s_api && s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
+    if (gal_load_u8(&s_running)) {
+        uint8_t ch = (s_srv.ap_req_channel == 6u) ? 6u : 36u;
+        int ap_rc = gal_apply_ap_ch(s_ap_en, ch, s_srv.perf_boosted ? 1 : 0);
+        if (s_ap_en && ap_rc != 0) s_ap_en = 0;
+    }
     if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
 }
 
@@ -2342,11 +2357,11 @@ static int gal_svc_remote_start(uint8_t band, uint8_t high_speed) {
     uint8_t want_ch = (band == 2u) ? 6u : 36u;
     int started_here = 0;
 
-    /* Start service first WITHOUT pre-setting s_ap_en so gal_timer_cb() inside
-     * gal_start_service() doesn't race/swallow AP errors or send MODE_AP twice. */
+    /* Session-only remote start: NEVER mutate persisted `s_enable`, so opening/closing
+     * the Luminol menu later cannot persist a one-off BLE Wi-Fi session into boot KV! */
     if (!gal_load_u8(&s_running)) {
         if (gal_start_service(0) != 0) return -1;
-        s_enable = 1;
+        s_remote_en  = 1u;
         started_here = 1;
     }
 
@@ -2361,7 +2376,7 @@ static int gal_svc_remote_start(uint8_t band, uint8_t high_speed) {
                 s_ap_en = 0;
                 /* BUG-3: Roll back freshly started service so heap/timer aren't leaked on failure */
                 if (started_here) {
-                    s_enable = 0;
+                    s_remote_en = 0u;
                     gal_stop_service(0);
                 }
                 return ap_rc;
@@ -2390,7 +2405,7 @@ static int gal_svc_remote_stop(uint8_t stop_service) {
     s_ap_en = 0;
     gal_apply_ap(0);
     if (stop_service && gal_load_u8(&s_running)) {
-        s_enable = 0;
+        s_remote_en = 0u;
         gal_stop_service(0);
         if (s_api && s_api->ui_toast) s_api->ui_toast("gal.toast.off", 1500u);
     }
@@ -2455,6 +2470,7 @@ static int gal_on_register(const S5PluginCtx *ctx) {
     s_enable     = 0;
     s_auto_perf  = 1;
     s_ap_en      = 0;
+    s_remote_en  = 0u;
     gal_store_u8(&s_tearing_down, 0u);
     gal_store_u8(&s_running, 0u);
     s_timer      = S5_SCHED_INVALID_HANDLE;
@@ -2503,11 +2519,13 @@ static int gal_on_register(const S5PluginCtx *ctx) {
             it.set_val       = ui_set_perf;
             (void)s_api->ui_register_item(page, &it);
 
+            /* Standalone AP is strictly session-only (never S5_UI_FLAG_PERSIST) so boot
+             * never hijacks MT6630 into ap0 ahead of Core Wi-Fi STA auto-connect! */
             memset(&it, 0, sizeof(it));
             it.plugin_fourcc = FOURCC_GALIOS;
             it.item_id       = 3u;
             it.kind          = S5_UI_TOGGLE;
-            it.flags         = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON;
+            it.flags         = S5_UI_FLAG_HIGHLIGHT_ON;
             it.label         = "gal.item.ap";
             it.get_val       = ui_get_ap;
             it.set_val       = ui_set_ap;

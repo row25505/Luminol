@@ -1039,9 +1039,11 @@ static void test_galios_svc(void) {
     assert(s_galios_svc.version == S5_GALIOS_SVC_VER);
     assert(s_galios_svc.struct_size == (uint32_t)sizeof(S5GaliosSvc));
 
-    /* Start 5G AP + High-Speed passed directly in MODE_AP flags (BUG-2 fix) */
+    /* Start 5G AP + High-Speed passed directly in MODE_AP flags (BUG-2 fix)
+     * Session-only: persisted s_enable MUST stay 0 so BLE never pollutes boot KV! */
     assert(s_galios_svc.remote_start(5u, 1u) == 0);
-    assert(s_enable == 1 && s_ap_en == 1 && s_srv.ap_started == 1u && s_srv.ap_channel == 36u);
+    assert(s_enable == 0 && s_remote_en == 1u && s_running == 1u &&
+           s_ap_en == 1 && s_srv.ap_started == 1u && s_srv.ap_channel == 36u);
     assert(s_srv.perf_boosted == 1u);
     assert(s_mock_wifi_last_mode == S5_NET_WIFI_MODE_AP && s_mock_wifi_last_ch == 36u &&
            (s_mock_wifi_last_flags & S5_NET_WIFI_F_HIGH_SPEED) != 0u);
@@ -1061,7 +1063,7 @@ static void test_galios_svc(void) {
     uint32_t calls_before = s_mock_wifi_ctrl_calls;
     assert(s_galios_svc.remote_start(2u, 1u) == 0);
     assert(s_mock_wifi_ctrl_calls == calls_before + 1u); /* Single MODE_AP, no redundant MODE_STOP */
-    assert(s_srv.ap_started == 1u && s_srv.ap_channel == 6u && s_srv.perf_boosted == 1u);
+    assert(s_enable == 0 && s_srv.ap_started == 1u && s_srv.ap_channel == 6u && s_srv.perf_boosted == 1u);
     assert(s_mock_wifi_last_mode == S5_NET_WIFI_MODE_AP && s_mock_wifi_last_ch == 6u &&
            (s_mock_wifi_last_flags & S5_NET_WIFI_F_HIGH_SPEED) != 0u);
 
@@ -1072,7 +1074,8 @@ static void test_galios_svc(void) {
 
     /* Stop AP + service */
     assert(s_galios_svc.remote_stop(1u) == 0);
-    assert(s_enable == 0 && s_ap_en == 0 && s_srv.ap_started == 0u && s_srv.perf_boosted == 0u);
+    assert(s_enable == 0 && s_remote_en == 0u && s_running == 0u &&
+           s_ap_en == 0 && s_srv.ap_started == 0u && s_srv.perf_boosted == 0u);
     assert(s_galios_svc.get_wifi_info(&info) == 0);
     assert((info.flags & (S5_GAL_WIFI_F_RUNNING | S5_GAL_WIFI_F_AP_ACTIVE)) == 0u);
     assert(info.tcp_port == 0u && info.psk[0] == '\0');
@@ -1080,22 +1083,26 @@ static void test_galios_svc(void) {
     /* BUG-3: Failed AP start rolls back freshly started service cleanly (0 heap/timer leak) */
     s_mock_wifi_ctrl_rc = S5_NET_ERR_BUSY;
     assert(s_galios_svc.remote_start(5u, 1u) == S5_NET_ERR_BUSY);
-    assert(s_enable == 0 && s_ap_en == 0 && s_running == 0u && s_srv.ap_started == 0u);
+    assert(s_enable == 0 && s_remote_en == 0u && s_ap_en == 0 && s_running == 0u && s_srv.ap_started == 0u);
     s_mock_wifi_ctrl_rc = S5_NET_OK;
 
-    /* External STA LAN already up -> remote_start(5,0) MUST preserve STA & never leak AP SSID/PSK */
+    /* External STA LAN already up -> remote_start(5,0) MUST preserve STA, never mutate s_enable, never leak AP SSID/PSK */
     s_mock_wifi_up = 1;
     s_mock_ipv4_be = 0x2D01A8C0u; /* 192.168.1.45 */
     assert(s_galios_svc.remote_start(5u, 0u) == 0);
-    assert(s_enable == 1 && s_ap_en == 0 && s_srv.ap_started == 0u);
+    assert(s_enable == 0 && s_remote_en == 1u && s_running == 1u && s_ap_en == 0 && s_srv.ap_started == 0u);
     assert(s_galios_svc.get_wifi_info(&info) == 0);
     assert((info.flags & (S5_GAL_WIFI_F_RUNNING | S5_GAL_WIFI_F_WIFI_UP)) ==
            (S5_GAL_WIFI_F_RUNNING | S5_GAL_WIFI_F_WIFI_UP));
     assert((info.flags & S5_GAL_WIFI_F_AP_ACTIVE) == 0u);
     assert(info.ipv4_be == 0x2D01A8C0u && info.ssid[0] == '\0' && info.psk[0] == '\0' && info.band == 0u);
-    assert(s_galios_svc.remote_stop(1u) == 0);
 
-    printf("[PASS] 6. S5GaliosSvc: remote 5G/2.4G AP start, band-switch HS, BUSY rollback, STA preservation & clean stop\n");
+    /* UI disable cleanly stops a BLE-started session too */
+    s_boot_ready = 1u;
+    ui_set_en(0, 0);
+    assert(s_running == 0u && s_remote_en == 0u && s_ap_en == 0);
+
+    printf("[PASS] 6. S5GaliosSvc: session-only remote 5G/2.4G AP, band-switch HS, BUSY rollback, STA preservation & clean stop\n");
 }
 
 int main(void) {
