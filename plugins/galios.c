@@ -2366,7 +2366,7 @@ static void ui_act_rescan(void *ctx) {
 }
 
 /* ============================================================================
- * Inter-Plugin Service (S5_SVC_GALIOS v1 — used by geotag.s5p BLE Wi-Fi Ctrl)
+ * Inter-Plugin Service (S5_SVC_GALIOS v1 — used by Core S5_SVC_BLEBUS EP_WIFI)
  * ============================================================================ */
 
 static int gal_svc_remote_start(uint8_t band, uint8_t high_speed) {
