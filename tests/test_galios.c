@@ -1109,6 +1109,61 @@ static void test_galios_svc(void) {
     printf("[PASS] 6. S5GaliosSvc: session-only remote 5G/2.4G AP, STA->AP switch, band-switch HS, BUSY rollback & clean stop\n");
 }
 
+static uint8_t s_mock_ble_ep_reg = 0u, s_mock_ble_act = 0u;
+static int     s_mock_ble_rc     = 0;
+static int mock_ble_reg(uint8_t ep, const S5BleEpOps *ops, void *ctx) {
+    (void)ops; (void)ctx;
+    if (ep != S5_BLE_EP_GALLERY) return -1;
+    s_mock_ble_ep_reg = 1u;
+    return 0;
+}
+static int mock_ble_unreg(uint8_t ep) {
+    if (ep == S5_BLE_EP_GALLERY) s_mock_ble_ep_reg = 0u;
+    return 0;
+}
+static int mock_ble_set_act(uint8_t ep, int active) {
+    if (ep != S5_BLE_EP_GALLERY) return -1;
+    if (active && s_mock_ble_rc != 0) return s_mock_ble_rc;
+    s_mock_ble_act = active ? 1u : 0u;
+    return 0;
+}
+static const S5BleBusSvc k_mock_ble_bus = {
+    .version       = S5_BLE_BUS_SVC_VER,
+    .struct_size   = (uint32_t)sizeof(S5BleBusSvc),
+    .register_ep   = mock_ble_reg,
+    .unregister_ep = mock_ble_unreg,
+    .set_active    = mock_ble_set_act,
+};
+
+static void test_galios_ble_standalone(void) {
+    s_ble_bus = &k_mock_ble_bus;
+    s_ble_ep_reg = 0u; s_ble_active = 0u; s_ble_en = 0; s_boot_ready = 1u;
+    s_mock_ble_ep_reg = 0u; s_mock_ble_act = 0u; s_mock_ble_rc = 0;
+
+    /* Standalone enable works with ZERO geotag dependency */
+    ui_set_ble(0, 1);
+    assert(s_ble_en == 1 && s_mock_ble_ep_reg == 1u && s_mock_ble_act == 1u && s_ble_active == 1u);
+
+    /* Disable releases BLE Bus cleanly */
+    ui_set_ble(0, 0);
+    assert(s_ble_en == 0 && s_mock_ble_act == 0u && s_ble_active == 0u);
+
+    /* Exclusive lease BUSY rolls back UI toggle cleanly */
+    s_mock_ble_rc = S5_NET_ERR_BUSY;
+    ui_set_ble(0, 1);
+    assert(s_ble_en == 0 && s_mock_ble_act == 0u && s_ble_active == 0u);
+
+    /* Unexpected BUS_STOPPED event auto-fuses toggle */
+    s_mock_ble_rc = 0;
+    ui_set_ble(0, 1);
+    assert(s_ble_en == 1 && s_ble_active == 1u);
+    gal_ble_on_link(0, S5_BLE_EV_BUS_STOPPED, 0u);
+    assert(s_ble_en == 0 && s_ble_active == 0u);
+
+    s_ble_bus = 0; s_ble_ep_reg = 0u; s_ble_active = 0u;
+    printf("[PASS] 7. galios standalone BLE Remote AP toggle, BUSY rollback & BUS_STOPPED fuse\n");
+}
+
 int main(void) {
     test_proto_and_exif();
     test_rw2_and_fuzz();
@@ -1116,6 +1171,7 @@ int main(void) {
     test_safe_delete();
     test_live_sync();
     test_galios_svc();
+    test_galios_ble_standalone();
     printf("ALL GALIOS HOST TESTS PASSED!\n");
     return 0;
 }

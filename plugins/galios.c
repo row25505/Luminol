@@ -19,6 +19,7 @@
  */
 #include <stddef.h>
 #include "s5_plugin_abi.h"
+#include "s5_ble_bus_abi.h"
 #include "common/s5_common.h"
 #include "common/s5_galios_svc.h"
 #include "galios_inc/s5_gal_proto.h"
@@ -76,6 +77,8 @@ static const S5TrEntry k_gal_tr[] = {
     TRANSLATION("gal.item.ap",        S5_LANG_ZH, "相机直连热点"),
     TRANSLATION("gal.item.ap_info",   S5_LANG_EN, "Hotspot / Pass"),
     TRANSLATION("gal.item.ap_info",   S5_LANG_ZH, "热点名称 / 密码"),
+    TRANSLATION("gal.item.ble",       S5_LANG_EN, "BLE Remote AP"),
+    TRANSLATION("gal.item.ble",       S5_LANG_ZH, "蓝牙遥控开热点"),
     TRANSLATION("gal.item.client",    S5_LANG_EN, "Connection"),
     TRANSLATION("gal.item.client",    S5_LANG_ZH, "连接状态"),
     TRANSLATION("gal.item.en",        S5_LANG_EN, "Wireless Album"),
@@ -100,6 +103,16 @@ static const S5TrEntry k_gal_tr[] = {
     TRANSLATION("gal.st.wait_wifi",   S5_LANG_ZH, "等待 Wi-Fi 就绪..."),
     TRANSLATION("gal.tab",            S5_LANG_EN, "Wireless Album"),
     TRANSLATION("gal.tab",            S5_LANG_ZH, "无线相册"),
+    TRANSLATION("gal.toast.ble_busy", S5_LANG_EN, "BLE busy (exclusive mode)"),
+    TRANSLATION("gal.toast.ble_busy", S5_LANG_ZH, "蓝牙已被其他插件独占"),
+    TRANSLATION("gal.toast.ble_fail", S5_LANG_EN, "BLE Remote AP failed"),
+    TRANSLATION("gal.toast.ble_fail", S5_LANG_ZH, "蓝牙遥控启动失败"),
+    TRANSLATION("gal.toast.ble_no_n", S5_LANG_EN, "Network base FW needed"),
+    TRANSLATION("gal.toast.ble_no_n", S5_LANG_ZH, "需要网络版底座固件"),
+    TRANSLATION("gal.toast.ble_off",  S5_LANG_EN, "BLE Remote AP OFF"),
+    TRANSLATION("gal.toast.ble_off",  S5_LANG_ZH, "蓝牙遥控热点已关闭"),
+    TRANSLATION("gal.toast.ble_on",   S5_LANG_EN, "BLE Remote AP ON"),
+    TRANSLATION("gal.toast.ble_on",   S5_LANG_ZH, "蓝牙遥控热点已开启"),
     TRANSLATION("gal.toast.no_net",   S5_LANG_EN, "Network base FW needed"),
     TRANSLATION("gal.toast.no_net",   S5_LANG_ZH, "需要网络版底座固件"),
     TRANSLATION("gal.toast.off",      S5_LANG_EN, "Wireless Album OFF"),
@@ -272,6 +285,10 @@ static int32_t          s_enable     = 0; /* Persisted UI toggle (Default OFF ->
 static int32_t          s_auto_perf  = 1; /* Auto High-Speed Wi-Fi while connected */
 static int32_t          s_ap_en      = 0; /* Session-only standalone AP (never persisted across boot) */
 static uint8_t          s_remote_en  = 0u; /* Session-only BLE remote start (never mutates s_enable) */
+static const S5BleBusSvc *s_ble_bus  = 0;
+static int32_t          s_ble_en     = 0;
+static uint8_t          s_ble_ep_reg = 0u;
+static uint8_t          s_ble_active = 0u;
 static uint8_t          s_boot_ready = 0u;
 static uint8_t          s_running    = 0u;
 static uint8_t          s_tearing_down = 0u;
@@ -2461,10 +2478,91 @@ static const S5GaliosSvc s_galios_svc = {
  * S5P3 3-Stage Fast-Boot Plugin Lifecycle
  * ============================================================================ */
 
+static void gal_ble_on_link(void *ctx, uint32_t ev, uint32_t arg) {
+    (void)ctx; (void)arg;
+    if (ev == S5_BLE_EV_BUS_STOPPED) {
+        s_ble_active = 0u;
+        s_ble_en     = 0;
+        if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+            s_api->ui_invalidate();
+    }
+}
+
+static const S5BleEpOps k_gal_ble_ops = {
+    .on_rx   = 0,
+    .on_read = 0,
+    .on_link = gal_ble_on_link,
+};
+
+static int gal_ble_apply(int enable) {
+    if (!s_ble_bus || !s_ble_bus->set_active) return S5_NET_ERR_DISABLED;
+    if (enable) {
+        if (!s_ble_ep_reg && s_ble_bus->register_ep) {
+            int rrc = s_ble_bus->register_ep(S5_BLE_EP_GALLERY, &k_gal_ble_ops, 0);
+            if (rrc != 0) return rrc;
+            s_ble_ep_reg = 1u;
+        }
+        int rc = s_ble_bus->set_active(S5_BLE_EP_GALLERY, 1);
+        if (rc == 0) s_ble_active = 1u;
+        return rc;
+    } else {
+        if (s_ble_active) {
+            (void)s_ble_bus->set_active(S5_BLE_EP_GALLERY, 0);
+            s_ble_active = 0u;
+        }
+        return 0;
+    }
+}
+
+static void gal_deferred_ble_autostart(void *ctx) {
+    (void)ctx;
+    if (gal_load_u8(&s_tearing_down) || !s_ble_en) return;
+    if (gal_ble_apply(1) != 0) s_ble_en = 0;
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+        s_api->ui_invalidate();
+}
+
+static int32_t ui_get_ble(void *ctx) { (void)ctx; return s_ble_en; }
+static void ui_set_ble(void *ctx, int32_t v) {
+    (void)ctx;
+    int nv = v ? 1 : 0;
+    if (!s_boot_ready) {
+        s_ble_en = nv;
+        return;
+    }
+    if (nv) {
+        int rc = gal_ble_apply(1);
+        if (rc != 0) {
+            s_ble_en = 0;
+            if (s_api && s_api->ui_toast) {
+                s_api->ui_toast((rc == S5_NET_ERR_BUSY) ? "gal.toast.ble_busy"
+                                : (rc == S5_NET_ERR_NO_DAEMON ? "gal.toast.ble_no_n" : "gal.toast.ble_fail"),
+                                1800u);
+            }
+            if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
+            return;
+        }
+        s_ble_en = 1;
+        if (s_api && s_api->ui_toast) s_api->ui_toast("gal.toast.ble_on", 1400u);
+    } else {
+        s_ble_en = 0;
+        (void)gal_ble_apply(0);
+        if (s_api && s_api->ui_toast) s_api->ui_toast("gal.toast.ble_off", 1400u);
+    }
+    if (s_api && s_api->ui_mark_cfg_dirty) s_api->ui_mark_cfg_dirty();
+    if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
+}
+
 static int gal_on_register(const S5PluginCtx *ctx) {
     if (s5_plugin_bind_api(ctx, &s_api_store) != 0) return -1;
     s_api = &s_api_store;
     s_ctx_unreg_svc = ctx ? ctx->unregister_service : 0;
+    s_ble_bus    = (ctx && ctx->query_service)
+                   ? (const S5BleBusSvc *)ctx->query_service(S5_SVC_BLEBUS, 1u)
+                   : 0;
+    s_ble_en     = 0;
+    s_ble_ep_reg = 0u;
+    s_ble_active = 0u;
     s_boot_ready = 0u;
     s_enable     = 0;
     s_auto_perf  = 1;
@@ -2486,6 +2584,10 @@ static int gal_on_register(const S5PluginCtx *ctx) {
 
     if (ctx && ctx->register_service)
         (void)ctx->register_service(S5_SVC_GALIOS, S5_GALIOS_SVC_VER, &s_galios_svc);
+    if (s_ble_bus && s_ble_bus->register_ep) {
+        if (s_ble_bus->register_ep(S5_BLE_EP_GALLERY, &k_gal_ble_ops, 0) == 0)
+            s_ble_ep_reg = 1u;
+    }
 
     S5_API_REG_TR(s_api, k_gal_tr);
 
@@ -2528,6 +2630,16 @@ static int gal_on_register(const S5PluginCtx *ctx) {
             it.label         = "gal.item.ap";
             it.get_val       = ui_get_ap;
             it.set_val       = ui_set_ap;
+            (void)s_api->ui_register_item(page, &it);
+
+            memset(&it, 0, sizeof(it));
+            it.plugin_fourcc = FOURCC_GALIOS;
+            it.item_id       = 9u;
+            it.kind          = S5_UI_TOGGLE;
+            it.flags         = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON;
+            it.label         = "gal.item.ble";
+            it.get_val       = ui_get_ble;
+            it.set_val       = ui_set_ble;
             (void)s_api->ui_register_item(page, &it);
 
             memset(&it, 0, sizeof(it));
@@ -2589,13 +2701,25 @@ static void gal_on_config_ready(const S5PluginCtx *ctx) {
     /* Strict fast-boot: defer network/heap startup to low-priority job */
     if (s_enable && s_api->sched_post_deferred)
         (void)s_api->sched_post_deferred(200u, S5_SCHED_PRIO_LOW, gal_deferred_autostart, 0);
+    if (s_ble_en && s_api->sched_post_deferred)
+        (void)s_api->sched_post_deferred(250u, S5_SCHED_PRIO_LOW, gal_deferred_ble_autostart, 0);
 }
 
 static void gal_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) {
     (void)ctx;
     gal_store_u8(&s_tearing_down, 1u);
-    if (reason != S5_DEINIT_POWER_OFF && s_ctx_unreg_svc)
-        (void)s_ctx_unreg_svc(S5_SVC_GALIOS);
+    if (reason != S5_DEINIT_POWER_OFF) {
+        if (s_ble_bus) {
+            if (s_ble_active && s_ble_bus->set_active)
+                (void)s_ble_bus->set_active(S5_BLE_EP_GALLERY, 0);
+            if (s_ble_ep_reg && s_ble_bus->unregister_ep)
+                (void)s_ble_bus->unregister_ep(S5_BLE_EP_GALLERY);
+        }
+        s_ble_active = 0u;
+        s_ble_ep_reg = 0u;
+        if (s_ctx_unreg_svc)
+            (void)s_ctx_unreg_svc(S5_SVC_GALIOS);
+    }
     gal_stop_service(reason == S5_DEINIT_POWER_OFF ? 1 : 0);
 }
 
