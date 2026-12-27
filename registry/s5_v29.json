@@ -286,7 +286,7 @@
     { "id": "key_dispatch_call",    "domain": "program",   "addr": "0x064759C6", "kind": "bl_callsite",     "expected_target": "0x06643680" },
     { "id": "ui_heartbeat_call",    "domain": "program",   "addr": "0x06475E62", "kind": "bl_callsite",     "expected_target": "0x06832C1C" },
     { "id": "phys_key_gate_call",   "domain": "program",   "addr": "0x06642F5C", "kind": "bl_callsite",     "expected_target": "0x066BFD22" },
-    { "id": "eye_sensor_sw_call",   "domain": "program",   "addr": "0x06644948", "kind": "bl_callsite",     "expected_target": "0x0664454E", "note": "EVF eye-sensor switch handler BL inside 0x066448FA (returns 1 on state change -> 0x06644B5A eco_timer_reset)" },
+    { "id": "eye_sensor_sw_call",   "domain": "program",   "addr": "0x06642E30", "kind": "bl_callsite",     "expected_target": "0x06642056", "note": "Physical switch/sensor dispatch BL inside 0x06642D22 (masks pkt[0x32] bits 2..3 EVF eye-sensor against prev_pkt[0x32] @ 0x08CA9656 during soft standby)" },
     { "id": "online_manual_call",         "domain": "program",   "addr": "0x0685942A", "kind": "bl_callsite",     "expected_target": "0x068A35A6" },
     { "id": "setup_pixel_ref_call",       "domain": "program",   "addr": "0x068596AE", "kind": "bl_callsite",     "expected_target": "0x06825F18" },
     { "id": "fn_lut_select_call",         "domain": "program",   "addr": "0x0686A074", "kind": "bl_callsite",     "expected_target": "0x06465A02" },

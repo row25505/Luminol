@@ -267,6 +267,7 @@ typedef struct {
     uint8_t  ap_down_ticks;
     uint8_t  standby_owned;
     uint8_t  pad_p0[2];
+    uint8_t  meta_wire[GAL_EXIF_WIRE_SZ];
 
     GalStream strm;
 } GalServer;
@@ -1322,9 +1323,8 @@ static void gal_handle_meta(uint16_t req_id, const uint8_t *p, uint32_t plen) {
         gal_send_err(req_id, GAL_ST_ERR_NOT_FOUND);
         return;
     }
-    uint8_t wire[GAL_EXIF_WIRE_SZ];
-    gal_encode_exif(wire, &info);
-    (void)gal_tcp_queue_frame(GAL_RSP_META, 0u, req_id, wire, sizeof(wire));
+    gal_encode_exif(s_srv.meta_wire, &info);
+    (void)gal_tcp_queue_frame(GAL_RSP_META, 0u, req_id, s_srv.meta_wire, sizeof(s_srv.meta_wire));
 }
 
 static void gal_emit_thumb_asset(uint16_t req_id, uint32_t oid) {
@@ -1504,6 +1504,9 @@ static void gal_handle_cancel(uint16_t req_id) {
     s_srv.batch_active = 0u;
     s_srv.del_gen++;
     s_srv.del_active   = 0u;
+    /* Advance transfer IDs past any late in-flight cancel-SACK window (never wraps to 0). */
+    for (uint32_t g = 0u; g < 4u; ++g)
+        (void)gal_next_xfer_id();
     if (st->tx_busy) {
         /* CPU3 BUDP TX is in flight; close fd and await TX_DONE (iOS sends instant cancel-SACK) */
         st->preread_gen++;
@@ -1804,21 +1807,15 @@ static void on_tcp_ev(void *ctx, int32_t cid, uint32_t ev,
     }
 }
 
-static void gal_build_disc_beacon(uint8_t rsp[GAL_DISC_RSP_SZ]) {
-    for (uint32_t i = 0u; i < GAL_DISC_RSP_SZ; ++i) rsp[i] = 0u;
-    gal_wr_u32le(rsp + 0u, GAL_DISC_MAGIC);
-    gal_wr_u16le(rsp + 4u, GAL_PROTO_VERSION);
-    gal_wr_u16le(rsp + 6u, GAL_TCP_PORT_DEFAULT);
-    gal_wr_u16le(rsp + 8u, s_srv.budp_opened ? s_srv.budp_port : 0u);
-    uint16_t df = 0u;
-    if (s_srv.budp_opened)  df |= 1u;
-    if (s_srv.perf_boosted) df |= 2u;
-    gal_wr_u16le(rsp + 10u, df);
-    gal_wr_u32le(rsp + 12u, gal_store_live_count(&s_store, 0u));
-    gal_wr_u32le(rsp + 16u, gal_store_live_count(&s_store, 1u));
-    const char *nm = "LUMIX DC-S5";
-    for (uint32_t i = 0u; nm[i] && i < 27u; ++i) rsp[20u + i] = (uint8_t)nm[i];
-}
+/* Static 48B LGLD beacon: offsets +8..+19 (budp_port, flags, sd1_cnt, sd2_cnt)
+ * are intentionally zeroed pre-auth; clients learn them post-LATH via HELLO. */
+static const uint8_t k_disc_bcn[GAL_DISC_RSP_SZ] = {
+    'L', 'G', 'L', 'D',
+    (uint8_t)(GAL_PROTO_VERSION & 0xFFu), (uint8_t)(GAL_PROTO_VERSION >> 8),
+    (uint8_t)(GAL_TCP_PORT_DEFAULT & 0xFFu), (uint8_t)(GAL_TCP_PORT_DEFAULT >> 8),
+    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+    'L', 'U', 'M', 'I', 'X', ' ', 'D', 'C', '-', 'S', '5', 0u
+};
 
 static void on_disc_udp_ev(void *ctx, int32_t uid, uint32_t ev,
                            uint32_t peer_ip_be, uint16_t peer_port,
@@ -1836,11 +1833,8 @@ static void on_disc_udp_ev(void *ctx, int32_t uid, uint32_t ev,
     /* Ignore our own broadcast beacons echoed back */
     if (len >= GAL_DISC_RSP_SZ) return;
 
-    uint8_t rsp[GAL_DISC_RSP_SZ];
-    gal_build_disc_beacon(rsp);
-
     if (s_api && s_api->net_udp_sendto)
-        (void)s_api->net_udp_sendto(uid, peer_ip_be, peer_port, rsp, sizeof(rsp));
+        (void)s_api->net_udp_sendto(uid, peer_ip_be, peer_port, k_disc_bcn, sizeof(k_disc_bcn));
 }
 
 /* ============================================================================
@@ -2009,11 +2003,9 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
         s_srv.conn_id < 0 && s_srv.disc_udp_id >= 0 && s_api->net_udp_sendto) {
         s_beacon_ticks++;
         if ((s_beacon_ticks & 3u) == 1u) {
-            uint8_t bcn[GAL_DISC_RSP_SZ];
-            gal_build_disc_beacon(bcn);
             uint32_t sub_bcast = (ns.ipv4_be & 0x00FFFFFFu) | 0xFF000000u;
-            (void)s_api->net_udp_sendto(s_srv.disc_udp_id, sub_bcast, GAL_UDP_DISC_PORT, bcn, sizeof(bcn));
-            (void)s_api->net_udp_sendto(s_srv.disc_udp_id, 0xFFFFFFFFu, GAL_UDP_DISC_PORT, bcn, sizeof(bcn));
+            (void)s_api->net_udp_sendto(s_srv.disc_udp_id, sub_bcast, GAL_UDP_DISC_PORT, k_disc_bcn, sizeof(k_disc_bcn));
+            (void)s_api->net_udp_sendto(s_srv.disc_udp_id, 0xFFFFFFFFu, GAL_UDP_DISC_PORT, k_disc_bcn, sizeof(k_disc_bcn));
         }
     }
 }

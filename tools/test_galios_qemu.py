@@ -206,14 +206,18 @@ def main() -> None:
                 eco_calls["rst5"] += 1
             def h_pgate(g_: vq.GDB) -> None:
                 g_.wreg(0, 0)
+            pkt_va = 0x0A008100  # Strictly after 16 KiB MMU L1 table (0x0A004000..0x0A007FFF)
+            g.wmem(pkt_va, bytes(88))
+            g.wmem(0x08CA9656, b"\x00")  # prev_pkt[0x32] = away
+
             def h_eye_sensor(g_: vq.GDB) -> None:
                 eco_calls["eye"] += 1
-                g_.wreg(0, 1)
+                eco_calls["last_b32"] = g_.rmem(pkt_va + 0x32, 1)[0]
 
-            # Verify s5_pwr_init() patched eye_sensor_sw_call (0x06644948: stock fff7 01fe -> BL hook)
-            eye_stock_bytes = bytes.fromhex("fff701fe")
-            eye_patched = g.rmem(0x06644948, 4)
-            assert eye_patched != eye_stock_bytes, "s5_pwr_init() did not patch 0x06644948 (eye_sensor_sw_call)"
+            # Verify s5_pwr_init() patched eye_sensor_sw_call (0x06642E30: stock fff7 11f9 -> BL hook)
+            eye_stock_bytes = bytes.fromhex("fff711f9")
+            eye_patched = g.rmem(0x06642E30, 4)
+            assert eye_patched != eye_stock_bytes, "s5_pwr_init() did not patch 0x06642E30 (eye_sensor_sw_call)"
 
             h_pwr = dict(h)
             h_pwr.update({
@@ -226,14 +230,15 @@ def main() -> None:
                 0x06844DD4: h_rst,
                 0x066BE4AE: h_rst5,
                 0x066BFD22: h_pgate,
-                0x0664454E: h_eye_sensor,
+                0x06642056: h_eye_sensor,
             })
-            for a in (0x06844862, 0x066ABCDC, 0x06842A8E, 0x066AE118, 0x0667B842, 0x0667B8A2, 0x06844DD4, 0x066BE4AE, 0x066BFD22, 0x0664454E, 0x0664494C):
+            for a in (0x06844862, 0x066ABCDC, 0x06842A8E, 0x066AE118, 0x0667B842, 0x0667B8A2, 0x06844DD4, 0x066BE4AE, 0x066BFD22, 0x06642056, 0x06642E34):
                 g.bp(a)
 
-            # 1) Awake: BL at 0x06644948 passes through to 0x0664454E (returns 1)
-            _, rc_eye0 = vq.run_thumb(g, 0x06644948, RET_TRAP, {0x0664494C}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
-            assert rc_eye0 == 1 and eco_calls["eye"] == 1, f"Awake eye sensor failed: rc={rc_eye0} calls={eco_calls}"
+            # 1) Awake: BL at 0x06642E30 passes pkt[0x32]=0xA4 unmodified to 0x06642056
+            g.wmem(pkt_va + 0x32, b"\xA4")
+            vq.run_thumb(g, 0x06642E30, RET_TRAP, {0x06642E34}, h_pwr, r0=pkt_va, lr=RET_TRAP)
+            assert eco_calls["eye"] == 1 and eco_calls["last_b32"] == 0xA4, f"Awake eye sensor failed: calls={eco_calls}"
 
             _, rc_wake0 = vq.run_thumb(g, pwr_wake_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
             assert rc_wake0 == 0, f"s5_pwr_wake_standby() initial no-op failed: rc={rc_wake0}"
@@ -249,9 +254,10 @@ def main() -> None:
             assert rc_slp == 0 and eco_after[0] == 2 and eco_after[1] == 0 and mon_after == 2 and lv_after == 1 and eco_calls["mon_off"] == 1 and eco_calls["lv_stb"] == 1, (
                 f"Standby failed: rc={rc_slp} eco={list(eco_after)} mon={mon_after} lv={lv_after} calls={eco_calls}"
             )
-            # 2) In standby: BL at 0x06644948 MUST return 0 without calling 0x0664454E
-            _, rc_eye1 = vq.run_thumb(g, 0x06644948, RET_TRAP, {0x0664494C}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
-            assert rc_eye1 == 0 and eco_calls["eye"] == 1, f"Standby eye sensor NOT suppressed: rc={rc_eye1} calls={eco_calls}"
+            # 2) In standby: BL at 0x06642E30 forwards to 0x06642056 with ONLY bits 2..3 masked (0xA4 -> 0xA0)
+            g.wmem(pkt_va + 0x32, b"\xA4")
+            vq.run_thumb(g, 0x06642E30, RET_TRAP, {0x06642E34}, h_pwr, r0=pkt_va, lr=RET_TRAP)
+            assert eco_calls["eye"] == 2 and eco_calls["last_b32"] == 0xA0, f"Standby eye sensor NOT masked: calls={eco_calls}"
 
             # keep_awake(1) in standby must NOT wake display
             vq.run_thumb(g, pwr_keep_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=1, lr=RET_TRAP)
@@ -273,9 +279,10 @@ def main() -> None:
             assert rc_wk == 0 and mon_wk == 0 and lv_wk == 0 and eco_calls["lv_exit"] == 1 and eco_calls["rst"] == 1, (
                 f"wake failed: rc={rc_wk} mon={mon_wk} lv={lv_wk} calls={eco_calls}"
             )
-            # 3) After wake: BL at 0x06644948 passes through again to 0x0664454E
-            _, rc_eye2 = vq.run_thumb(g, 0x06644948, RET_TRAP, {0x0664494C}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
-            assert rc_eye2 == 1 and eco_calls["eye"] == 2, f"Post-wake eye sensor failed: rc={rc_eye2} calls={eco_calls}"
+            # 3) After wake: BL at 0x06642E30 passes pkt[0x32]=0xA4 unmodified again to 0x06642056
+            g.wmem(pkt_va + 0x32, b"\xA4")
+            vq.run_thumb(g, 0x06642E30, RET_TRAP, {0x06642E34}, h_pwr, r0=pkt_va, lr=RET_TRAP)
+            assert eco_calls["eye"] == 3 and eco_calls["last_b32"] == 0xA4, f"Post-wake eye sensor failed: calls={eco_calls}"
             _, rc_st2 = vq.run_thumb(g, pwr_get_state_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
             in_stb2, _, _, _ = g.rmem(pwr_st_va, 4)
             assert rc_st2 == 0 and in_stb2 == 0, f"Expected in_standby==0 after wake: rc={rc_st2} in_stb={in_stb2}"
@@ -294,9 +301,9 @@ def main() -> None:
             _, rc_un = vq.run_thumb(g, unload_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0, f"s5_plugin_unload('galios.s5p') failed: rc={rc_un}"
             vq.run_thumb(g, shutdown_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
-            eye_restored = g.rmem(0x06644948, 4)
-            assert eye_restored == eye_stock_bytes, f"0x06644948 not restored on core_shutdown: {eye_restored.hex()}"
-            print("[PASS] 4. S5_DEINIT_UNLOAD & core_shutdown (S5_DEINIT_POWER_OFF) clean teardown (+ 0x06644948 restored)!")
+            eye_restored = g.rmem(0x06642E30, 4)
+            assert eye_restored == eye_stock_bytes, f"0x06642E30 not restored on core_shutdown: {eye_restored.hex()}"
+            print("[PASS] 4. S5_DEINIT_UNLOAD & core_shutdown (S5_DEINIT_POWER_OFF) clean teardown (+ 0x06642E30 restored)!")
 
     print("ALL 4 GALIOS QEMU TESTS PASSED!")
 

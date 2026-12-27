@@ -52,6 +52,8 @@ static uint32_t build_test_jpeg(uint8_t *buf, uint32_t cap, char lat_ref, char l
 
     uint32_t pool = 512u;
     uint32_t off_model = pool; memcpy(buf + tiff + pool, "DC-S5\0", 6); pool += 8;
+    uint32_t off_desc  = pool; memcpy(buf + tiff + pool, "SpektraFilm | [Warm] Portra 400 -> Endura | CS:V-Log\0", 53); pool += 56;
+    uint32_t off_sw    = pool; memcpy(buf + tiff + pool, "Ver.2.9 | SPK:[Warm] Portra 400 / Cinema (50%)\0", 47); pool += 48;
     uint32_t off_date  = pool; memcpy(buf + tiff + pool, "2026:12:23 14:30:05\0", 20); pool += 20;
     uint32_t off_tz    = pool; memcpy(buf + tiff + pool, "+08:00\0", 7); pool += 8;
     uint32_t off_lens  = pool; memcpy(buf + tiff + pool, "LUMIX S 50/F1.8\0", 16); pool += 16;
@@ -90,12 +92,14 @@ static uint32_t build_test_jpeg(uint8_t *buf, uint32_t cap, char lat_ref, char l
     uint32_t exif_rel = 100u;
     uint32_t gps_rel  = 300u;
     uint32_t ifd1_rel = 440u;
-    put16le(buf + ifd0, 4u);
-    put_ifd_entry(buf + ifd0 + 2 + 0 * 12, 0x0110u, 2u, 6u, off_model);
-    put_ifd_entry(buf + ifd0 + 2 + 1 * 12, 0x0112u, 3u, 1u, 6u);
-    put_ifd_entry(buf + ifd0 + 2 + 2 * 12, 0x8769u, 4u, 1u, exif_rel);
-    put_ifd_entry(buf + ifd0 + 2 + 3 * 12, 0x8825u, 4u, 1u, gps_rel);
-    put32le(buf + ifd0 + 2 + 4 * 12, ifd1_rel);
+    put16le(buf + ifd0, 6u);
+    put_ifd_entry(buf + ifd0 + 2 + 0 * 12, 0x010Eu, 2u, 53u, off_desc);
+    put_ifd_entry(buf + ifd0 + 2 + 1 * 12, 0x0110u, 2u, 6u, off_model);
+    put_ifd_entry(buf + ifd0 + 2 + 2 * 12, 0x0112u, 3u, 1u, 6u);
+    put_ifd_entry(buf + ifd0 + 2 + 3 * 12, 0x0131u, 2u, 47u, off_sw);
+    put_ifd_entry(buf + ifd0 + 2 + 4 * 12, 0x8769u, 4u, 1u, exif_rel);
+    put_ifd_entry(buf + ifd0 + 2 + 5 * 12, 0x8825u, 4u, 1u, gps_rel);
+    put32le(buf + ifd0 + 2 + 6 * 12, ifd1_rel);
 
     uint32_t eifd = tiff + exif_rel;
     put16le(buf + eifd, 11u);
@@ -167,6 +171,8 @@ static void test_proto_and_exif(void) {
     assert((ex.flags & GAL_EXIF_F_HAS_GPS) != 0u);
     assert((ex.flags & GAL_EXIF_F_HAS_ALT) != 0u);
     assert((ex.flags & GAL_EXIF_F_HAS_LENS) != 0u);
+    assert((ex.flags & GAL_EXIF_F_HAS_SW) != 0u);
+    assert((ex.flags & GAL_EXIF_F_HAS_DESC) != 0u);
     assert(ex.width == 6000u && ex.height == 4000u && ex.iso == 400u);
     assert(ex.exposure_num == 1u && ex.exposure_den == 1000u);
     assert(ex.fnumber_num == 18u && ex.fnumber_den == 10u);
@@ -179,6 +185,9 @@ static void test_proto_and_exif(void) {
     assert(ex.gps_hour == 6u && ex.gps_minute == 30u && ex.gps_second == 5u);
     assert(strcmp(ex.camera_model, "DC-S5") == 0);
     assert(strcmp(ex.lens_model, "LUMIX S 50/F1.8") == 0);
+    assert(ex.schema_ver == GAL_EXIF_SCHEMA_VER);
+    assert(strcmp(ex.software, "Ver.2.9 | SPK:[Warm] Portra 400 / Cinema (50%)") == 0);
+    assert(strcmp(ex.image_desc, "SpektraFilm | [Warm] Portra 400 -> Endura | CS:V-Log") == 0);
     assert(strcmp(ex.offset_time, "+08:00") == 0);
     assert(toff > 0u && tlen == 128u && jpg[toff] == 0xFFu && jpg[toff + 1u] == 0xD8u);
 
@@ -189,6 +198,9 @@ static void test_proto_and_exif(void) {
     assert((int32_t)gal_rd_u32le(wire + 64u) == 356762000);
     assert((int32_t)gal_rd_u32le(wire + 68u) == 1396503000);
     assert((int32_t)gal_rd_u32le(wire + 72u) == 4250);
+    assert(gal_rd_u16le(wire + 82u) == GAL_EXIF_SCHEMA_VER);
+    assert(strcmp((const char *)(wire + 196u), ex.software) == 0);
+    assert(strcmp((const char *)(wire + 260u), ex.image_desc) == 0);
 
     /* South / West hemisphere + below sea level + short malformed GPSDateStamp (P0-3 UBSan) */
     uint32_t jlen_sw = build_test_jpeg(jpg, sizeof(jpg), 'S', 'W', 1u);
@@ -1273,6 +1285,21 @@ static void test_galios_standby(void) {
     printf("[PASS] 9. galios standby API, error mapping & stop-wake\n");
 }
 
+static void test_galios_cancel_xfer_gap(void) {
+    mock_reset_all();
+    setup_plugin_api();
+    assert(gal_start_service(0) == 0);
+    s_srv.next_xfer_id = 10u;
+    gal_handle_cancel(1u);
+    assert(s_srv.next_xfer_id >= 14u);
+    /* Verify wraparound near UINT32_MAX skips 0 cleanly */
+    s_srv.next_xfer_id = 0xFFFFFFFEu;
+    gal_handle_cancel(2u);
+    assert(s_srv.next_xfer_id >= 2u && s_srv.next_xfer_id < 16u);
+    gal_stop_service();
+    printf("[PASS] 10. gal_handle_cancel advances next_xfer_id gap & skips 0\n");
+}
+
 int main(void) {
     test_proto_and_exif();
     test_rw2_and_fuzz();
@@ -1283,6 +1310,7 @@ int main(void) {
     test_galios_ble_standalone();
     test_galios_wifi_and_client_recovery();
     test_galios_standby();
+    test_galios_cancel_xfer_gap();
     printf("ALL GALIOS HOST TESTS PASSED!\n");
     return 0;
 }

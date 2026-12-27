@@ -1004,6 +1004,7 @@ static uint32_t gal_store_probe_and_thumb_ex(GalStore *st, uint32_t obj_id,
     for (uint32_t i = 0u; i < (uint32_t)sizeof(meta); ++i) mp[i] = 0u;
     meta.obj_id = obj_id;
     meta.orientation = 1u;
+    meta.schema_ver = GAL_EXIF_SCHEMA_VER;
 
     int is_vid   = (it->media_type == GAL_MEDIA_MP4 || it->media_type == GAL_MEDIA_MOV);
     int open_raw = (!is_vid && !it->has_jpg && it->has_raw) ? 1 : 0;

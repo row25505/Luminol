@@ -118,7 +118,9 @@
 
 /* Wire sizes (fixed, packed LE, verified across C & Swift tests) */
 #define GAL_LIST_ENTRY_WIRE_SZ     48u
-#define GAL_EXIF_WIRE_SZ           196u
+#define GAL_EXIF_WIRE_SZ           388u
+/* Bump in lockstep with iOS PhotoExifMetadata.currentSchemaVersion / GalleryProtocol.exifSchemaVersion */
+#define GAL_EXIF_SCHEMA_VER        2u
 #define GAL_DISC_RSP_SZ            48u
 #define GAL_DEL_REQ_WIRE_SZ        44u
 #define GAL_DEL_RSP_WIRE_SZ        8u
@@ -137,8 +139,10 @@
 #define GAL_EXIF_F_HAS_LENS        (1u << 3)
 #define GAL_EXIF_F_HAS_PREVIEW     (1u << 4)
 #define GAL_EXIF_F_HAS_GPS_TIME    (1u << 5)
+#define GAL_EXIF_F_HAS_SW          (1u << 6)
+#define GAL_EXIF_F_HAS_DESC        (1u << 7)
 
-/* Compact parsed EXIF + GPS metadata (196 bytes on wire, little-endian) */
+/* Compact parsed EXIF + GPS metadata (388 bytes on wire, little-endian) */
 typedef struct {
     uint32_t obj_id;           /* +0   */
     uint32_t flags;            /* +4   GAL_EXIF_F_* */
@@ -169,14 +173,17 @@ typedef struct {
     uint8_t  gps_hour;         /* +78  */
     uint8_t  gps_minute;       /* +79  */
     uint8_t  gps_second;       /* +80  */
-    uint8_t  pad0[3];          /* +81  */
+    uint8_t  pad0;             /* +81  */
+    uint16_t schema_ver;       /* +82  GAL_EXIF_SCHEMA_VER (0 in legacy FW) */
     uint32_t preview_off;      /* +84  Internal: file offset of preview JPEG (RW2 JpgFromRaw or 0) */
     uint32_t preview_len;      /* +88  Internal: byte length of preview JPEG */
     char     date_taken[20];   /* +92  "YYYY:MM:DD HH:MM:SS\0" */
     char     offset_time[8];   /* +112 "+08:00\0" */
     char     camera_model[24]; /* +120 "DC-S5\0" */
     char     lens_model[52];   /* +144 "LUMIX S 50/F1.8\0" */
-} S5GalExifInfo;               /* Total = 196 bytes */
+    char     software[64];     /* +196 "Ver.2.9 | SPK:Portra 400\0" */
+    char     image_desc[128];  /* +260 "SpektraFilm | ...\0" */
+} S5GalExifInfo;               /* Total = 388 bytes */
 
 typedef uint8_t s5_gal_exif_sz_check[(sizeof(S5GalExifInfo) == GAL_EXIF_WIRE_SZ) ? 1 : -1];
 
@@ -238,12 +245,15 @@ static inline void gal_encode_exif(uint8_t dst[GAL_EXIF_WIRE_SZ], const S5GalExi
     dst[78] = e->gps_hour;
     dst[79] = e->gps_minute;
     dst[80] = e->gps_second;
+    gal_wr_u16le(dst + 82u, e->schema_ver);
     gal_wr_u32le(dst + 84u, e->preview_off);
     gal_wr_u32le(dst + 88u, e->preview_len);
     for (uint32_t i = 0u; i < 20u; ++i) dst[92u  + i] = (uint8_t)e->date_taken[i];
     for (uint32_t i = 0u; i < 8u;  ++i) dst[112u + i] = (uint8_t)e->offset_time[i];
     for (uint32_t i = 0u; i < 24u; ++i) dst[120u + i] = (uint8_t)e->camera_model[i];
     for (uint32_t i = 0u; i < 52u; ++i) dst[144u + i] = (uint8_t)e->lens_model[i];
+    for (uint32_t i = 0u; i < 64u; ++i)  dst[196u + i] = (uint8_t)e->software[i];
+    for (uint32_t i = 0u; i < 128u; ++i) dst[260u + i] = (uint8_t)e->image_desc[i];
 }
 
 #endif /* S5_GAL_PROTO_H */

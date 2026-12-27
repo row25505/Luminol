@@ -341,6 +341,12 @@ static int gal_ex_parse_tiff(const uint8_t *buf, uint32_t n, uint32_t tiff,
         } else if (tag == 0x0112u && out) {
             uint16_t ori = (uint16_t)gal_ex_short_or_long(ep, le, typ);
             if (ori >= 1u && ori <= 8u) out->orientation = ori;
+        } else if (tag == 0x010Eu && typ == 2u && out) {
+            gal_ex_copy_ascii(out->image_desc, sizeof(out->image_desc), buf, n, tiff, ep, le);
+            if (out->image_desc[0] != '\0') out->flags |= GAL_EXIF_F_HAS_DESC;
+        } else if (tag == 0x0131u && typ == 2u && out) {
+            gal_ex_copy_ascii(out->software, sizeof(out->software), buf, n, tiff, ep, le);
+            if (out->software[0] != '\0') out->flags |= GAL_EXIF_F_HAS_SW;
         } else if (tag == 0x0132u && typ == 2u && out && out->date_taken[0] == '\0') {
             gal_ex_copy_ascii(out->date_taken, sizeof(out->date_taken), buf, n, tiff, ep, le);
         } else if (tag == 0x0002u && tmagic == 0x0055u && out && out->width == 0u) {
@@ -363,6 +369,7 @@ static int gal_ex_parse_tiff(const uint8_t *buf, uint32_t n, uint32_t tiff,
 
     if (out) {
         out->flags |= GAL_EXIF_F_VALID;
+        if (out->schema_ver == 0u) out->schema_ver = GAL_EXIF_SCHEMA_VER;
         if (exif_rel) gal_ex_parse_exif_subifd(buf, n, tiff, exif_rel, le, out);
         if (gps_rel)  gal_ex_parse_gps_ifd(buf, n, tiff, gps_rel, le, out);
     }

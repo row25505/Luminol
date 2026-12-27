@@ -12,9 +12,10 @@
  *     s5_fw_disp_mon_off_set(0, 2) within ~10-16 ms.
  *   - s5_pwr_keep_awake(1) skips s5_fw_eco_timer_reset() while in standby so
  *     periodic network keep-alive does NOT wake the screen or CMOS.
- *   - s5_pwr_init() installs a single BL hook at 0x06644948 (eye_sensor_sw_call,
- *     0x066448FA -> 0x0664454E) so EVF proximity sensor edges are ignored while
- *     soft standby is active (no background LCD<->EVF toggle or 0x06644B5A wake).
+ *   - s5_pwr_init() installs a single BL hook at 0x06642E30 (eye_sensor_sw_call,
+ *     0x06642D22 -> 0x06642056) that masks ONLY pkt[0x32] bits 2..3 (EVF eye-sensor)
+ *     to cached prev_pkt[0x32] @ 0x08CA9656 while soft standby is active, then always
+ *     forwards so all other physical switches/buttons and non-EVF bits work normally.
  */
 #include "s5_pwr_abi.h"
 #include "s5_sdk.h"
@@ -23,7 +24,10 @@
 #include "s5_key_abi.h"
 #include "common/s5_bits.h"
 
-#define VA_EYE_SENSOR_SW_CALL   0x06644948u /* BL 0x0664454E inside 0x066448FA (stock: f7ff fe01) */
+#define VA_EYE_SENSOR_SW_CALL   0x06642E30u /* BL 0x06642056 inside 0x06642D22 (stock: fff7 11f9) */
+#define VA_PHYS_PREV_EYE_BYTE   0x08CA9656u /* Cached prev_pkt[0x32] @ 0x08CA9624 + 0x32 */
+#define PHYS_EYE_SENSOR_OFF     0x32u       /* pkt[0x32] bits 2..3 = [pkt+0x30] bits 18..19 */
+#define PHYS_EYE_SENSOR_MASK    0x0Cu       /* 0x00=away, 0x04=near */
 
 #define ECO_STATE_MON_OFF       2u
 #define ECO_STATE_PRE_MON_OFF   3u
@@ -33,18 +37,21 @@
 #define ECO_CAN_SLEEP_MODE      9u
 #define PHYS_PWR_SW_ON_BIT      0x00000001u
 
-typedef uint32_t (*s5_eye_sensor_fn)(const void *pkt);
+typedef void (*s5_eye_sensor_fn)(void *pkt);
 
 static volatile uint8_t s_standby_armed   = 0u;
 static S5HookId         s_hk_eye_sensor   = S5_HOOK_INVALID_ID;
 static s5_eye_sensor_fn s_next_eye_sensor = 0;
+#ifdef S5_HOST_TEST
+static uint8_t          s_mock_prev_eye_byte = 0u;
+#endif
 
 static int pwr_is_standby_hw(void) {
     return ((S5_VAR_DISP_MON_MASK & 2u) != 0u || S5_VAR_LV_STANDBY != 0u) ? 1 : 0;
 }
 
-static uint32_t pwr_hook_eye_sensor(const void *pkt) {
-    if (s_standby_armed != 0u) {
+static void pwr_hook_eye_sensor(void *pkt) {
+    if (s_standby_armed != 0u && pkt != 0) {
         uint32_t eco_st = (uint32_t)S5_VAR_ECO_STATE[0];
         if ((S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) != 0u &&
             S5_VAR_POFF_REASON == 0u &&
@@ -52,10 +59,17 @@ static uint32_t pwr_hook_eye_sensor(const void *pkt) {
             eco_st != ECO_STATE_SLEEP_PREP &&
             (S5_VAR_DISP_MON_MASK & 2u) != 0u &&
             S5_VAR_LV_STANDBY != 0u) {
-            return 0u; /* Ignore EVF proximity sensor while in soft standby */
+#ifdef S5_HOST_TEST
+            uint8_t prev_b = s_mock_prev_eye_byte;
+#else
+            uint8_t prev_b = *(const volatile uint8_t *)(uintptr_t)VA_PHYS_PREV_EYE_BYTE;
+#endif
+            volatile uint8_t *new_b = (volatile uint8_t *)pkt + PHYS_EYE_SENSOR_OFF;
+            *new_b = (uint8_t)((*new_b & ~PHYS_EYE_SENSOR_MASK) | (prev_b & PHYS_EYE_SENSOR_MASK));
         }
     }
-    return s_next_eye_sensor ? s_next_eye_sensor(pkt) : 0u;
+    if (s_next_eye_sensor)
+        s_next_eye_sensor(pkt);
 }
 
 void s5_pwr_init(void) {
@@ -87,12 +101,14 @@ void s5_pwr_shutdown_poweroff(void) {
 }
 
 #ifdef S5_HOST_TEST
-uint32_t s5_pwr_test_eye_sensor_hook(const void *pkt, uint32_t (*orig_fn)(const void *)) {
+void s5_pwr_test_eye_sensor_hook(void *pkt, uint8_t prev_eye_byte, void (*orig_fn)(void *)) {
     s5_eye_sensor_fn prev = s_next_eye_sensor;
+    uint8_t prev_b = s_mock_prev_eye_byte;
     s_next_eye_sensor = orig_fn;
-    uint32_t rv = pwr_hook_eye_sensor(pkt);
+    s_mock_prev_eye_byte = prev_eye_byte;
+    pwr_hook_eye_sensor(pkt);
     s_next_eye_sensor = prev;
-    return rv;
+    s_mock_prev_eye_byte = prev_b;
 }
 #endif
 

@@ -47,7 +47,7 @@ void s5_pwr_shutdown(void);
 void s5_pwr_shutdown_poweroff(void);
 void s5_pwr_poll_tick(void);
 #ifdef S5_HOST_TEST
-uint32_t s5_pwr_test_eye_sensor_hook(const void *pkt, uint32_t (*orig_fn)(const void *));
+void s5_pwr_test_eye_sensor_hook(void *pkt, uint8_t prev_eye_byte, void (*orig_fn)(void *));
 #endif
 
 #endif /* S5_PWR_ABI_H */
