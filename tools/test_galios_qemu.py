@@ -61,6 +61,12 @@ def main() -> None:
     ui_state_addr = int(syms["g_ui_state"], 16)
     unload_fn = int(syms["s5_plugin_unload"], 16) | 1
     shutdown_fn = int(syms["core_shutdown"], 16) | 1
+    core_elf = args.mod_manifest.parent / "s5_devkit_core.elf"
+    core_syms = _elf_syms(core_elf) if core_elf.is_file() else {}
+    pwr_get_state_fn = (int(syms["s5_pwr_get_state"], 16) if "s5_pwr_get_state" in syms else core_syms["s5_pwr_get_state"]) | 1
+    pwr_sleep_fn = (int(syms["s5_pwr_sleep"], 16) if "s5_pwr_sleep" in syms else core_syms["s5_pwr_sleep"]) | 1
+    pwr_wake_fn = (int(syms["s5_pwr_wake_standby"], 16) if "s5_pwr_wake_standby" in syms else core_syms["s5_pwr_wake_standby"]) | 1
+    pwr_keep_fn = (int(syms["s5_pwr_keep_awake"], 16) if "s5_pwr_keep_awake" in syms else core_syms["s5_pwr_keep_awake"]) | 1
 
     galios_s5p = args.mods_dir / "galios.s5p"
     assert galios_s5p.is_file(), f"Missing {galios_s5p}"
@@ -136,15 +142,100 @@ def main() -> None:
             else:
                 print("[PASS] 2. Symbol-free boot check OK (plg_galios.elf absent)")
 
-            # 3. DevLink Hot-Unload (S5_DEINIT_UNLOAD) + Power-Off (S5_DEINIT_POWER_OFF via core_shutdown)
+            # 3. Core s5_pwr API against real stock 03_program.bin Thumb-2 prologues
+            # Run s5_pwr_get_state FIRST before setting breakpoints on eco/standby funcs
+            # so pwr_check_fp() reads unmodified stock bytes!
+            pwr_st_va = 0x0A004300
+            g.wmem(0x08AA0D00, bytes([1, 0, 1, 0]))
+            g.wmem(0x08CA96AC, struct.pack("<I", 1))
+            g.wmem(0x08AA1130, struct.pack("<I", 0))
+            g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
+            g.wmem(0x08AA1110, struct.pack("<I", 1))
+            g.wmem(0x08AA1120, struct.pack("<I", 0))
+            g.wmem(0x08A928B4, struct.pack("<I", 1))
+            g.wmem(0x08AA0F96, b"\x01")
+            g.wmem(0x08AA0FF8, struct.pack("<I", 0))
+            g.wmem(0x08AA0CA7, b"\x01")
+            g.wmem(pwr_st_va, b"\x00" * 4)
+
+            eco_calls = {"stop": 0, "mon_off": 0, "lv_stb": 0, "rst": 0, "rst5": 0}
+            def h_can_sleep(g_: vq.GDB) -> None:
+                g_.wreg(0, 9)
+            def h_busy(g_: vq.GDB) -> None:
+                g_.wreg(0, 0)
+            def h_stop(g_: vq.GDB) -> None:
+                eco_calls["stop"] += 1
+            def h_mon_off(g_: vq.GDB) -> None:
+                eco_calls["mon_off"] += 1
+            def h_lv_stb(g_: vq.GDB) -> None:
+                eco_calls["lv_stb"] += 1
+            def h_rst(g_: vq.GDB) -> None:
+                eco_calls["rst"] += 1
+                g_.wmem(0x08AA0D00, bytes([1, 1, 1, 0]))
+            def h_rst5(g_: vq.GDB) -> None:
+                eco_calls["rst5"] += 1
+            def h_pgate(g_: vq.GDB) -> None:
+                g_.wreg(0, 0)
+
+            # Check fp_ok against raw stock firmware FIRST (only stub can_sleep/busy when invoked)
+            # Note: s5_pwr_get_state calls can_sleep/busy ONLY AFTER pwr_check_fp() succeeds,
+            # so temporarily intercepting 0x06844862/0x066ABCDC would patch their prologues!
+            # Instead call s5_pwr_sleep(99, 0) first? No, inval exits before pwr_check_fp.
+            # Read stock bytes directly from memory and verify via s5_pwr_wake_standby() (does not call can_sleep/busy)!
+            _, rc_wake0 = vq.run_thumb(g, pwr_wake_fn, RET_TRAP, {RET_TRAP}, h, lr=RET_TRAP)
+            assert rc_wake0 == 0, f"s5_pwr_wake_standby() FP check failed on real 03_program.bin: rc={rc_wake0}"
+
+            # Now FP is verified & cached; attach HLE stubs for standby/keep-awake/wake execution
+            h_pwr = dict(h)
+            h_pwr.update({
+                0x06844862: h_can_sleep,
+                0x066ABCDC: h_busy,
+                0x06842A8E: h_stop,
+                0x066AE118: h_mon_off,
+                0x0667B842: h_lv_stb,
+                0x06844DD4: h_rst,
+                0x066BE4AE: h_rst5,
+                0x066BFD22: h_pgate,
+            })
+            for a in (0x06844862, 0x066ABCDC, 0x06842A8E, 0x066AE118, 0x0667B842, 0x06844DD4, 0x066BE4AE, 0x066BFD22):
+                g.bp(a)
+
+            _, rc_st = vq.run_thumb(g, pwr_get_state_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
+            fp_ok, in_stb, eco_st, can_stb = g.rmem(pwr_st_va, 4)
+            assert rc_st == 0 and fp_ok == 1 and in_stb == 0 and can_stb == 1, f"Bad pwr_state: rc={rc_st} bytes={(fp_ok, in_stb, eco_st, can_stb)}"
+
+            _, rc_slp = vq.run_thumb(g, pwr_sleep_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=0, r1=0, lr=RET_TRAP)
+            eco_after = g.rmem(0x08AA0D00, 2)
+            assert rc_slp == 0 and eco_after[0] == 2 and eco_after[1] == 1 and eco_calls["mon_off"] == 1 and eco_calls["lv_stb"] == 1, (
+                f"Standby failed: rc={rc_slp} eco={list(eco_after)} calls={eco_calls}"
+            )
+            # keep_awake(1) in standby must NOT wake display
+            vq.run_thumb(g, pwr_keep_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=1, lr=RET_TRAP)
+            assert eco_calls["rst"] == 0 and eco_calls["rst5"] == 1 and eco_calls["stop"] == 2, f"keep_awake woke standby: {eco_calls}"
+            # wake restores display cleanly
+            _, rc_wk = vq.run_thumb(g, pwr_wake_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
+            assert rc_wk == 0 and eco_calls["rst"] == 1, f"wake failed: rc={rc_wk} calls={eco_calls}"
+            _, rc_st2 = vq.run_thumb(g, pwr_get_state_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
+            _, in_stb2, _, _ = g.rmem(pwr_st_va, 4)
+            assert rc_st2 == 0 and in_stb2 == 0, f"Expected in_standby==0 after wake: rc={rc_st2} in_stb={in_stb2}"
+            if "s_sys_pwr" in plg_syms and "gal_has_standby_api" in plg_syms:
+                gal_base = rec["load_base"]
+                bound_pwr = struct.unpack("<I", g.rmem(gal_base + plg_syms["s_sys_pwr"], 4))[0]
+                assert bound_pwr != 0, "galios.s5p did not bind S5_SVC_SYS v4 (s_sys_pwr == 0)"
+                has_stb_fn = (gal_base + plg_syms["gal_has_standby_api"]) | 1
+                _, rc_hs = vq.run_thumb(g, has_stb_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
+                assert rc_hs == 1, f"gal_has_standby_api() returned {rc_hs}, expected 1"
+            print(f"[PASS] 3. Core s5_pwr API verified on real stock 03_program.bin (FP OK + standby/keep-awake/wake + galios v4 bind): {eco_calls}")
+
+            # 4. DevLink Hot-Unload (S5_DEINIT_UNLOAD) + Power-Off (S5_DEINIT_POWER_OFF via core_shutdown)
             name_va = 0x0A004200
             g.wmem(name_va, b"galios.s5p\x00")
-            _, rc_un = vq.run_thumb(g, unload_fn, RET_TRAP, {RET_TRAP}, h, r0=name_va, lr=RET_TRAP)
+            _, rc_un = vq.run_thumb(g, unload_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0, f"s5_plugin_unload('galios.s5p') failed: rc={rc_un}"
-            vq.run_thumb(g, shutdown_fn, RET_TRAP, {RET_TRAP}, h, lr=RET_TRAP)
-            print("[PASS] 3. S5_DEINIT_UNLOAD & core_shutdown (S5_DEINIT_POWER_OFF) clean teardown!")
+            vq.run_thumb(g, shutdown_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
+            print("[PASS] 4. S5_DEINIT_UNLOAD & core_shutdown (S5_DEINIT_POWER_OFF) clean teardown!")
 
-    print("ALL 3 GALIOS QEMU TESTS PASSED!")
+    print("ALL 4 GALIOS QEMU TESTS PASSED!")
 
 
 if __name__ == "__main__":

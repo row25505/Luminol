@@ -55,7 +55,8 @@ void *memset(void *dst, int c, size_t n) {
 #define GAL_SD_PREREAD_SLICE     (64u * 1024u) /* <= 64 KiB/tick to respect s5_sched 4 ms budget */
 #define GAL_TIMER_MS             500u
 #define GAL_KEEP_AWAKE_MS        20000u
-#define GAL_ACTIVE_PROTECT_MS    10000u /* Reject cross-IP takeover while active client < 10s */
+#define GAL_CLIENT_IDLE_TIMEOUT_MS 20000u /* Drop dead/ghost clients so beacons resume & reconnects succeed */
+#define GAL_ACTIVE_PROTECT_MS    3000u  /* Reject cross-IP takeover while active client < 3s */
 #define GAL_BUDP_DRAIN_MAX_MS    500u   /* Bounded drain wait before freeing DMA slabs */
 #define GAL_SHOT_SETTLE_MS       900u   /* Debounce burst shots before notifying iOS */
 #define GAL_PROBE_AFTER_SHOT_MS  1500u  /* Fast post-shot follow-up probes (catches late SD/RW2 flush) */
@@ -194,8 +195,13 @@ typedef struct {
 
     uint32_t next_xfer_id;
     uint32_t last_activity_ms;
+    uint32_t ap_start_ms;
+    uint32_t conn_ipv4_be;
     uint32_t tx_total_kb;
     uint32_t last_speed_kbps;
+    uint8_t  ap_seen_up;
+    uint8_t  wifi_down_ticks;
+    uint8_t  pad_conn[2];
 
     /* Per-camera generated Standalone AP credentials (never hardcoded "12345678") */
     char     ap_ssid[24];
@@ -270,13 +276,17 @@ typedef struct {
     uint8_t  probe_slot_next;
     uint8_t  probe_dir_idx;
     uint8_t  probe_phase;     /* 0 = root, 1 = subdir[probe_dir_idx] */
-    uint8_t  pad_p0[3];
+    uint8_t  pending_hello_standby;
+    uint8_t  ap_down_ticks;
+    uint8_t  standby_owned;
+    uint32_t standby_gen;
 
     GalStream strm;
 } GalServer;
 
 static S5CoreApi        s_api_store;
 static const S5CoreApi *s_api          = 0;
+static const S5SysSvc  *s_sys_pwr      = 0;
 static int            (*s_ctx_unreg_svc)(uint32_t fourcc) = 0;
 static S5KvHandle       s_kv         = S5_KV_INVALID_HANDLE;
 static S5SchedHandle    s_timer      = S5_SCHED_INVALID_HANDLE;
@@ -385,6 +395,10 @@ static void gal_keep_awake_tick(void) {
     if (s_srv.conn_id < 0) return;
     uint32_t now = gal_now_ms();
     if (now - s_srv.last_activity_ms > GAL_KEEP_AWAKE_MS) return;
+    if (s_sys_pwr && s_sys_pwr->pwr_keep_awake) {
+        s_sys_pwr->pwr_keep_awake(1);
+        return;
+    }
     typedef int (*phys_gate_fn)(void);
     typedef void (*eco_rst_fn)(void);
     phys_gate_fn gate = (phys_gate_fn)(uintptr_t)(VA_FW_PHYS_KEY_GATE | 1u);
@@ -392,6 +406,26 @@ static void gal_keep_awake_tick(void) {
     ((eco_rst_fn)(uintptr_t)(VA_FW_ECO_TIMER_RESET | 1u))();
     ((eco_rst_fn)(uintptr_t)(VA_FW_ECO_5MIN_RESET | 1u))();
 #endif
+}
+
+static int gal_has_standby_api(void) {
+    if (!s_sys_pwr || !s_sys_pwr->pwr_sleep || !s_sys_pwr->pwr_wake_standby || !s_sys_pwr->pwr_get_state)
+        return 0;
+    S5PwrState pst;
+    if (s_sys_pwr->pwr_get_state(&pst) != S5_PWR_OK)
+        return 0;
+    return pst.fp_ok ? 1 : 0;
+}
+
+static void gal_hello_standby_job(void *ctx) {
+    if (!gal_load_u8(&s_running) || gal_load_u8(&s_tearing_down))
+        return;
+    if ((uint32_t)(uintptr_t)ctx != s_srv.standby_gen || s_srv.conn_id < 0 || !s_srv.client_hello)
+        return;
+    if (s_sys_pwr && s_sys_pwr->pwr_sleep) {
+        if (s_sys_pwr->pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_OK)
+            s_srv.standby_owned = 1u;
+    }
 }
 
 /* ============================================================================
@@ -514,18 +548,24 @@ static int gal_apply_ap_ch(int enable_ap, uint8_t channel, int high_speed, int f
         for (uint32_t i = 0u; s_srv.ap_psk[i]  && i < 63u; ++i) req.psk[i]  = s_srv.ap_psk[i];
         int wrc = s_api->net_wifi_ctrl(&req);
         if (wrc != S5_NET_OK) return wrc;
-        s_srv.ap_started   = 1u;
-        s_srv.ap_channel   = want_ch;
-        s_srv.perf_boosted = high_speed ? 1u : 0u;
+        s_srv.ap_started    = 1u;
+        s_srv.ap_channel    = want_ch;
+        s_srv.ap_start_ms   = gal_now_ms();
+        s_srv.ap_seen_up    = 0u;
+        s_srv.ap_down_ticks = 0u;
+        s_srv.perf_boosted  = high_speed ? 1u : 0u;
         return 0;
     } else if (s_srv.ap_started) {
         S5NetWifiCtrlReq req;
         memset(&req, 0, sizeof(req));
         req.mode = S5_NET_WIFI_MODE_STOP;
         (void)s_api->net_wifi_ctrl(&req);
-        s_srv.ap_started   = 0u;
-        s_srv.ap_channel   = 0u;
-        s_srv.perf_boosted = 0u; /* wifi_ctrl_teardown() resets CPU3 perf + SDIO HS */
+        s_srv.ap_started    = 0u;
+        s_srv.ap_channel    = 0u;
+        s_srv.ap_start_ms   = 0u;
+        s_srv.ap_seen_up    = 0u;
+        s_srv.ap_down_ticks = 0u;
+        s_srv.perf_boosted  = 0u; /* wifi_ctrl_teardown() resets CPU3 perf + SDIO HS */
     }
     return 0;
 }
@@ -727,6 +767,7 @@ static void gal_stream_finish_chunk0(void) {
         gal_stream_reset(1);
         return;
     }
+    s_srv.last_activity_ms = gal_now_ms();
 
     /* Start pre-reading chunk 1 while iOS arms its BUDP receiver! */
     gal_stream_kick_preread();
@@ -791,11 +832,13 @@ static void gal_stream_pump_tcp(void) {
         for (uint32_t i = 0u; i < slice; ++i) dst[GAL_FRAME_HDR_SZ + 8u + i] = src[i];
         s_srv.tcp_tx_len += GAL_FRAME_HDR_SZ + 8u + slice;
         st->tcp_sent_off += slice;
+        s_srv.last_activity_ms = gal_now_ms();
         gal_tcp_flush();
     }
 
     if (st->tcp_sent_off >= len) {
         s_srv.tx_total_kb += (len + 512u) >> 10;
+        s_srv.last_activity_ms = gal_now_ms();
         st->filled[cur]   = 0u;
         st->tcp_sent_off  = 0u;
         st->cur_chunk++;
@@ -947,6 +990,7 @@ static void gal_finish_async_scan(void) {
     s_srv.scan_active    = 0u;
     s_srv.scan_retry     = 0u;
     s_srv.scan_wait_kind = GAL_SCAN_WAIT_NONE;
+    s_srv.last_activity_ms = gal_now_ms();
 
     /* P1-5: Restore shot_seq snapshotted at scan START (never swallow shots fired mid-scan!) */
     s_srv.last_notified_shot_seq = s_srv.scan_start_shot_seq;
@@ -1108,6 +1152,7 @@ static void gal_batch_thumb_job(void *ctx) {
     if (gal_tcp_queue_frame(GAL_RSP_THUMB_BATCH, 0u, s_srv.batch_req_id, rsp, sizeof(rsp)) != 0) {
         gal_stream_reset(1);
     }
+    s_srv.last_activity_ms = gal_now_ms();
 }
 
 /* ============================================================================
@@ -1246,6 +1291,7 @@ static void gal_emit_hello_rsp(uint16_t req_id) {
     if (sd1_cnt > 0u)       caps |= GAL_CAP_SD1;
     if (sd2_cnt > 0u)       caps |= GAL_CAP_SD2;
     if (gal_has_unlink_api()) caps |= GAL_CAP_DELETE;
+    if (gal_has_standby_api()) caps |= GAL_CAP_STANDBY;
 
     uint8_t rsp[48];
     for (uint32_t i = 0u; i < sizeof(rsp); ++i) rsp[i] = 0u;
@@ -1259,6 +1305,13 @@ static void gal_emit_hello_rsp(uint16_t req_id) {
     for (uint32_t i = 0u; m[i] && i < 27u; ++i) rsp[20u + i] = (uint8_t)m[i];
 
     (void)gal_tcp_queue_frame(GAL_RSP_HELLO, 0u, req_id, rsp, sizeof(rsp));
+    if (s_srv.pending_hello_standby) {
+        s_srv.pending_hello_standby = 0u;
+        s_srv.standby_gen++;
+        if (s_api && s_api->sched_post_deferred)
+            (void)s_api->sched_post_deferred(100u, S5_SCHED_PRIO_LOW, gal_hello_standby_job,
+                                             (void *)(uintptr_t)s_srv.standby_gen);
+    }
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
 }
 
@@ -1267,9 +1320,11 @@ static void gal_handle_hello(uint16_t req_id, const uint8_t *p, uint32_t plen) {
     uint16_t cli_port  = (plen >= 4u) ? gal_rd_u16le(p + 2u) : 0u;
     uint32_t cli_flags = (plen >= 8u) ? gal_rd_u32le(p + 4u) : 0u;
 
-    s_srv.client_hello     = 1u;
-    s_srv.client_budp_port = cli_port;
-    s_srv.client_use_budp  = ((cli_flags & GAL_CLI_F_USE_BUDP) && cli_port != 0u && s_srv.budp_opened) ? 1u : 0u;
+    s_srv.client_hello          = 1u;
+    s_srv.client_budp_port      = cli_port;
+    s_srv.client_use_budp       = ((cli_flags & GAL_CLI_F_USE_BUDP) && cli_port != 0u && s_srv.budp_opened) ? 1u : 0u;
+    s_srv.standby_gen++;
+    s_srv.pending_hello_standby = ((cli_flags & GAL_CLI_F_ENTER_STANDBY) && gal_has_standby_api()) ? 1u : 0u;
 
     if (s_auto_perf || (cli_flags & GAL_CLI_F_REQ_HIGH_SPEED))
         gal_apply_perf(1);
@@ -1679,6 +1734,7 @@ static void gal_delete_job(void *ctx) {
         gal_wr_u32le(rsp + 4u, s_srv.del_obj_id);
         (void)gal_tcp_queue_frame(GAL_RSP_DELETE, 0u, s_srv.del_req_id, rsp, sizeof(rsp));
     }
+    s_srv.last_activity_ms = gal_now_ms();
     if (s_api && s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
         s_api->ui_invalidate();
 }
@@ -1736,6 +1792,13 @@ static void gal_handle_poll_status(uint16_t req_id) {
     if (s_srv.batch_active || s_srv.del_active ||
         s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy)
         flags |= GAL_STAT_F_BUSY;
+    if (s_sys_pwr && s_sys_pwr->pwr_get_state) {
+        S5PwrState pst;
+        if (s_sys_pwr->pwr_get_state(&pst) == S5_PWR_OK) {
+            if (pst.in_standby) flags |= GAL_STAT_F_STANDBY;
+            else s_srv.standby_owned = 0u;
+        }
+    }
 
     uint8_t rsp[GAL_STATUS_RSP_WIRE_SZ];
     gal_wr_u32le(rsp + 0u,  s_srv.change_seq);
@@ -1743,6 +1806,36 @@ static void gal_handle_poll_status(uint16_t req_id) {
     gal_wr_u32le(rsp + 8u,  gal_store_live_count(&s_store, 1u));
     gal_wr_u32le(rsp + 12u, flags);
     (void)gal_tcp_queue_frame(GAL_RSP_STATUS, 0u, req_id, rsp, sizeof(rsp));
+}
+
+static void gal_handle_set_standby(uint16_t req_id, const uint8_t *p, uint32_t plen) {
+    if (!gal_has_standby_api()) {
+        uint8_t rsp[4] = { GAL_ST_ERR_UNSUP, 0u, 0u, 0u };
+        (void)gal_tcp_queue_frame(GAL_RSP_STANDBY, 0u, req_id, rsp, sizeof(rsp));
+        return;
+    }
+    uint8_t en = (plen >= 1u) ? p[0] : 1u;
+    s_srv.pending_hello_standby = 0u;
+    s_srv.standby_gen++;
+
+    int rc = en ? s_sys_pwr->pwr_sleep(S5_PWR_MODE_STANDBY, 0u)
+                : s_sys_pwr->pwr_wake_standby();
+    if (rc == S5_PWR_OK)
+        s_srv.standby_owned = en ? 1u : 0u;
+    S5PwrState pst;
+    memset(&pst, 0, sizeof(pst));
+    (void)s_sys_pwr->pwr_get_state(&pst);
+    if (!pst.in_standby)
+        s_srv.standby_owned = 0u;
+
+    uint8_t st = GAL_ST_OK;
+    if (rc == S5_PWR_ERR_FP)         st = GAL_ST_ERR_UNSUP;
+    else if (rc == S5_PWR_ERR_INVAL) st = GAL_ST_ERR_INVAL;
+    else if (rc != S5_PWR_OK)        st = GAL_ST_ERR_BUSY;
+    uint8_t err_abs = (rc < 0) ? (((-rc) > 255) ? 255u : (uint8_t)(-rc)) : 0u;
+
+    uint8_t rsp[4] = { st, pst.in_standby, err_abs, 0u };
+    (void)gal_tcp_queue_frame(GAL_RSP_STANDBY, 0u, req_id, rsp, sizeof(rsp));
 }
 
 static void gal_handle_set_perf(uint16_t req_id, const uint8_t *p, uint32_t plen) {
@@ -1772,6 +1865,7 @@ static void gal_dispatch_frame(uint8_t type, uint8_t flags, uint16_t req_id,
         case GAL_CMD_SET_PERF:    gal_handle_set_perf(req_id, payload, plen);    break;
         case GAL_CMD_DELETE:      gal_handle_delete(req_id, payload, plen);      break;
         case GAL_CMD_POLL_STATUS: gal_handle_poll_status(req_id);                break;
+        case GAL_CMD_SET_STANDBY: gal_handle_set_standby(req_id, payload, plen); break;
         case GAL_CMD_PING:
             (void)gal_tcp_queue_frame(GAL_RSP_PONG, 0u, req_id, payload, (plen <= 8u) ? plen : 8u);
             break;
@@ -1791,6 +1885,8 @@ static void gal_drop_client(int close_socket) {
     s_srv.conn_id          = -1;
     s_srv.peer_ip_be       = 0u;
     s_srv.peer_tcp_port    = 0u;
+    s_srv.conn_ipv4_be     = 0u;
+    s_srv.wifi_down_ticks  = 0u;
     s_srv.client_hello     = 0u;
     s_srv.client_budp_port = 0u;
     s_srv.client_use_budp  = 0u;
@@ -1807,6 +1903,8 @@ static void gal_drop_client(int close_socket) {
     s_srv.probe_post_shot_left = 0u;
     s_srv.probe_parity         = 0u;
     s_srv.probe_hot_slot       = 0u;
+    s_srv.pending_hello_standby = 0u;
+    s_srv.standby_gen++;
     gal_handle_cancel(0u);
     gal_apply_perf(0);
     if (s_api && s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
@@ -1816,10 +1914,13 @@ static void on_tcp_accept(void *ctx, int32_t lid, int32_t cid,
                           uint32_t peer_ip_be, uint16_t peer_port) {
     (void)ctx;
     if (lid != s_srv.listener_id) return;
-    /* Protect active client from cross-IP kick DoS while allowing same-IP reconnects */
+    /* Protect active hello'd client from cross-IP kick DoS while allowing stale/same-IP reconnects */
     if (s_srv.conn_id >= 0 && s_srv.conn_id != cid) {
         uint32_t idle_ms = gal_now_ms() - s_srv.last_activity_ms;
-        if (peer_ip_be != s_srv.peer_ip_be && idle_ms < GAL_ACTIVE_PROTECT_MS) {
+        int client_busy = (s_srv.scan_active || s_srv.batch_active || s_srv.del_active ||
+                           s_srv.strm.mode != GAL_STREAM_IDLE || s_srv.strm.tx_busy);
+        if (s_srv.client_hello && peer_ip_be != s_srv.peer_ip_be &&
+            (client_busy || idle_ms < GAL_ACTIVE_PROTECT_MS)) {
             if (s_api && s_api->net_tcp_close) (void)s_api->net_tcp_close(cid);
             return;
         }
@@ -1828,6 +1929,14 @@ static void on_tcp_accept(void *ctx, int32_t lid, int32_t cid,
     s_srv.conn_id          = cid;
     s_srv.peer_ip_be       = peer_ip_be;
     s_srv.peer_tcp_port    = peer_port;
+    s_srv.conn_ipv4_be     = 0u;
+    s_srv.wifi_down_ticks  = 0u;
+    if (s_api && s_api->net_get_status) {
+        S5NetStatus ns;
+        memset(&ns, 0, sizeof(ns));
+        if (s_api->net_get_status(&ns) == 0 && ns.wifi_up && ns.ipv4_be != 0u)
+            s_srv.conn_ipv4_be = ns.ipv4_be;
+    }
     s_srv.client_hello     = 0u;
     s_srv.client_budp_port = 0u;
     s_srv.client_use_budp  = 0u;
@@ -2020,11 +2129,77 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
         s_srv.budp_id      = -1;
         s_srv.budp_opened  = 0u;
         s_srv.budp_port    = 0u;
-        s_srv.perf_boosted = 0u;
-        s_srv.ap_started   = 0u;
-        s_srv.ap_channel   = 0u;
+        s_srv.perf_boosted          = 0u;
+        s_srv.ap_started            = 0u;
+        s_srv.ap_channel            = 0u;
+        s_srv.ap_start_ms           = 0u;
+        s_srv.ap_seen_up            = 0u;
+        s_srv.ap_down_ticks         = 0u;
+        s_srv.conn_ipv4_be          = 0u;
+        s_srv.wifi_down_ticks       = 0u;
+        s_srv.client_hello          = 0u;
+        s_srv.pending_hello_standby = 0u;
+        s_srv.standby_gen++;
+        s_ap_en                     = 0;
         gal_stream_reset(1);
         return;
+    }
+
+    /* Reconcile ap_started if system Wi-Fi switched ap0->wlan0, stopped ap0, or timed out.
+     * Gate ap_seen_up latching and transient-down clearing behind a 2s post-start settle window
+     * and 2 consecutive down ticks so 5G <-> 2.4G band switches never orphan the new ap0. */
+    if (s_srv.ap_started && has_ns && ns.linux_ready) {
+        int ap_cleared = 0;
+        int32_t elapsed = (int32_t)(now_ms - s_srv.ap_start_ms);
+        if (elapsed >= 2000 && ns.wifi_up && ns.ipv4_be != 0u && gal_is_ap_iface(&ns)) {
+            s_srv.ap_seen_up    = 1u;
+            s_srv.ap_down_ticks = 0u;
+        } else if (ns.wifi_up && ns.ipv4_be != 0u && !gal_is_ap_iface(&ns)) {
+            if (elapsed >= 2000 && (s_srv.ap_seen_up || elapsed >= 4000)) {
+                if (++s_srv.ap_down_ticks >= 2u)
+                    ap_cleared = 1;
+            }
+        } else if (elapsed >= 2000 && s_srv.ap_seen_up && (!ns.wifi_up || ns.ipv4_be == 0u)) {
+            if (++s_srv.ap_down_ticks >= 2u)
+                ap_cleared = 1;
+        } else if (!s_srv.ap_seen_up && elapsed >= 25000) {
+            ap_cleared = 1;
+        }
+        if (ap_cleared) {
+            s_srv.ap_started    = 0u;
+            s_srv.ap_channel    = 0u;
+            s_srv.ap_start_ms   = 0u;
+            s_srv.ap_seen_up    = 0u;
+            s_srv.ap_down_ticks = 0u;
+            s_srv.perf_boosted  = 0u;
+            s_ap_en             = 0;
+            if (s_api->ui_is_open && s_api->ui_is_open()) s_api->ui_invalidate();
+        }
+    }
+
+    /* Drop ghost client on Wi-Fi down (2 ticks), IPv4 switch, or idle timeout */
+    if (s_srv.conn_id >= 0) {
+        if (has_ns && (!ns.wifi_up || ns.ipv4_be == 0u)) {
+            if (++s_srv.wifi_down_ticks >= 2u) {
+                gal_drop_client(1);
+            }
+        } else if (has_ns && ns.wifi_up && ns.ipv4_be != 0u) {
+            s_srv.wifi_down_ticks = 0u;
+            if (s_srv.conn_ipv4_be == 0u) {
+                s_srv.conn_ipv4_be = ns.ipv4_be;
+            } else if (ns.ipv4_be != s_srv.conn_ipv4_be) {
+                gal_drop_client(1);
+            }
+        }
+        if (s_srv.conn_id >= 0 &&
+            !s_srv.scan_active && !s_srv.batch_active && !s_srv.del_active &&
+            (s_srv.strm.mode == GAL_STREAM_IDLE ||
+             s_srv.strm.mode == GAL_STREAM_ASSET_WAIT ||
+             s_srv.strm.mode == GAL_STREAM_THUMB_READY) &&
+            !s_srv.strm.tx_busy && !s_srv.strm.preread_active &&
+            (int32_t)(now_ms - s_srv.last_activity_ms) >= (int32_t)GAL_CLIENT_IDLE_TIMEOUT_MS) {
+            gal_drop_client(1);
+        }
     }
 
     /* Lazy-open listeners once CPU3 s5netd is ready */
@@ -2146,6 +2321,8 @@ static void gal_stop_service(int is_power_off) {
     s_srv.last_notified_shot_seq = __atomic_load_n(&s_srv.shot_seq, __ATOMIC_ACQUIRE);
     s_srv.scan_wait_kind         = GAL_SCAN_WAIT_NONE;
     s_srv.ui_rescan_deferred     = 0u;
+    s_srv.pending_hello_standby  = 0u;
+    s_srv.standby_gen++;
 
     /* P0-1: In dram_sleep (POWER_OFF), skip sched_del_timer, photo_unregister & VFS file_close! */
     if (is_power_off) {
@@ -2193,6 +2370,10 @@ static void gal_stop_service(int is_power_off) {
         } else {
             (void)gal_apply_perf(0);
         }
+        if (s_srv.standby_owned && s_sys_pwr && s_sys_pwr->pwr_wake_standby) {
+            (void)s_sys_pwr->pwr_wake_standby();
+        }
+        s_srv.standby_owned = 0u;
         if (s_srv.net_ref_held && s_api->net_set_enabled)
             (void)s_api->net_set_enabled(0);
     }
@@ -2210,6 +2391,12 @@ static void gal_stop_service(int is_power_off) {
     s_srv.perf_boosted     = 0u;
     s_srv.ap_started       = 0u;
     s_srv.ap_channel       = 0u;
+    s_srv.ap_start_ms      = 0u;
+    s_srv.ap_seen_up       = 0u;
+    s_srv.ap_down_ticks    = 0u;
+    s_srv.standby_owned    = 0u;
+    s_srv.conn_ipv4_be     = 0u;
+    s_srv.wifi_down_ticks  = 0u;
     s_ap_en                = 0;
     s_remote_en            = 0u;
     s_srv.rx_len           = 0u;
@@ -2560,6 +2747,14 @@ static int gal_on_register(const S5PluginCtx *ctx) {
     s_ble_bus    = (ctx && ctx->query_service)
                    ? (const S5BleBusSvc *)ctx->query_service(S5_SVC_BLEBUS, 1u)
                    : 0;
+    s_sys_pwr    = 0;
+    if (ctx && ctx->query_service) {
+        const S5SysSvc *sys4 = (const S5SysSvc *)ctx->query_service(S5_SVC_SYS, 4u);
+        if (sys4 && sys4->struct_size >= (uint32_t)(offsetof(S5SysSvc, pwr_get_state) +
+                                                    sizeof(sys4->pwr_get_state))) {
+            s_sys_pwr = sys4;
+        }
+    }
     s_ble_en     = 0;
     s_ble_ep_reg = 0u;
     s_ble_active = 0u;

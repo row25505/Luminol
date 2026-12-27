@@ -13,7 +13,7 @@
  *      - P1-2: Stale deferred job generation rejected cleanly after CMD_CANCEL + restart
  *      - P1-3: Stale listener/UDP IDs cleared on S5_NET_EV_CLOSED; net down clears net_ref_held
  *      - P1-5: Partial OOM in gal_start_service rolls back cleanly
- *      - P1-7: Cross-IP client kick rejected while active client < 10 s; un-HELLO'd commands rejected
+ *      - P1-7: Cross-IP client kick rejected while active client < 3 s or busy; un-HELLO'd commands rejected
  */
 #include <assert.h>
 #include <stdio.h>
@@ -609,12 +609,9 @@ static void test_plugin_runtime_and_security(void) {
     assert(strncmp(s_srv.ap_ssid, "Luminol-S5-", 11) == 0);
     assert(strlen(s_srv.ap_psk) == 10 && strcmp(s_srv.ap_psk, "12345678") != 0);
 
-    /* 3. Accept client + P1-7 cross-IP kick protection + un-HELLO'd rejection */
+    /* 3. Accept client + un-HELLO'd rejection (cross-IP kick protection applies once HELLO'd) */
     on_tcp_accept(0, 10, 101, 0x0A01A8C0u, 40000u);
     assert(s_srv.conn_id == 101);
-    /* Different IP while active < 10s must be rejected */
-    on_tcp_accept(0, 10, 102, 0x0B01A8C0u, 40001u);
-    assert(s_srv.conn_id == 101 && s_mock_tcp_closed_last == 102);
 
     /* Sending LIST before HELLO returns GAL_RSP_ERR(INVAL) */
     uint8_t list_req[8] = { GAL_SLOT_ALL, 0u, 10u, 0u, 0u, 0u, 0u, 0u };
@@ -1164,6 +1161,212 @@ static void test_galios_ble_standalone(void) {
     printf("[PASS] 7. galios standalone BLE Remote AP toggle, BUSY rollback & BUS_STOPPED fuse\n");
 }
 
+static void test_galios_wifi_and_client_recovery(void) {
+    mock_reset_all();
+    setup_plugin_api();
+    s_mock_wifi_up = 1;
+    s_mock_ipv4_be = 0x0136A8C0u; /* ap0 192.168.54.1 */
+    assert(gal_start_service(0) == 0);
+    s_srv.listener_id = 10;
+    s_srv.disc_udp_id = 20;
+    s_srv.budp_id     = 30;
+    s_srv.budp_opened = 1u;
+
+    /* 1. AP state reconciliation when ap0 -> wlan0 switch happens externally (2s settle + 2 down ticks) */
+    assert(gal_apply_ap_ch(1, 36u, 1, 1) == 0);
+    s_ap_en = 1;
+    assert(s_srv.perf_boosted == 1u);
+    s_mock_tick_ms += 2500u;
+    gal_timer_cb(0, s_mock_tick_ms); /* Marks ap_seen_up = 1 after settle */
+    assert(s_srv.ap_started == 1u && s_srv.ap_seen_up == 1u);
+
+    /* 1B. 5G -> 2.4G band switch survives transient ap0 down during settle window */
+    assert(gal_apply_ap_ch(1, 6u, 1, 1) == 0);
+    s_mock_wifi_up = 0; s_mock_ipv4_be = 0u;
+    gal_timer_cb(0, s_mock_tick_ms + 500u); /* old ap0 torn down during <2s settle */
+    assert(s_srv.ap_started == 1u && s_srv.ap_channel == 6u && s_ap_en == 1);
+    s_mock_wifi_up = 1; s_mock_ipv4_be = 0x0136A8C0u;
+    s_mock_tick_ms += 2500u;
+    gal_timer_cb(0, s_mock_tick_ms); /* new ap0 settled */
+    assert(s_srv.ap_started == 1u && s_srv.ap_seen_up == 1u);
+
+    /* External wlan0 replaces ap0 -> cleared after 2 down ticks AND resets perf_boosted */
+    s_mock_ipv4_be = 0x2D01A8C0u;
+    gal_timer_cb(0, s_mock_tick_ms + 500u);
+    assert(s_srv.ap_started == 1u); /* 1st tick tolerated */
+    gal_timer_cb(0, s_mock_tick_ms + 1000u);
+    assert(s_srv.ap_started == 0u && s_ap_en == 0 && s_srv.ap_channel == 0u && s_srv.perf_boosted == 0u);
+
+    /* 2. Client dropped on IPv4 change */
+    s_mock_tcp_closed_last = -1;
+    on_tcp_accept(0, 10, 1, 0x0236A8C0u, 50001u);
+    assert(s_srv.conn_id == 1 && s_srv.conn_ipv4_be == 0x2D01A8C0u);
+    s_mock_ipv4_be = 0x0136A8C0u;
+    gal_timer_cb(0, s_mock_tick_ms + 1500u);
+    assert(s_srv.conn_id == -1 && s_mock_tcp_closed_last == 1);
+
+    /* 3. Client dropped after 2 consecutive Wi-Fi down ticks */
+    s_mock_tcp_closed_last = -1;
+    on_tcp_accept(0, 10, 2, 0x0236A8C0u, 50002u);
+    s_mock_wifi_up = 0;
+    gal_timer_cb(0, s_mock_tick_ms + 2000u);
+    assert(s_srv.conn_id == 2); /* 1st tick tolerated */
+    gal_timer_cb(0, s_mock_tick_ms + 2500u);
+    assert(s_srv.conn_id == -1 && s_mock_tcp_closed_last == 2);
+
+    /* 4. Idle ghost client dropped after GAL_CLIENT_IDLE_TIMEOUT_MS (including ASSET_WAIT & THUMB_READY) */
+    s_mock_wifi_up = 1;
+    s_mock_ipv4_be = 0x0136A8C0u;
+    s_mock_tcp_closed_last = -1;
+    on_tcp_accept(0, 10, 3, 0x0236A8C0u, 50003u);
+    s_srv.last_activity_ms = s_mock_tick_ms;
+    gal_timer_cb(0, s_mock_tick_ms + GAL_CLIENT_IDLE_TIMEOUT_MS - 1000u);
+    assert(s_srv.conn_id == 3);
+    s_srv.strm.mode = GAL_STREAM_ASSET_WAIT;
+    s_srv.strm.tx_busy = 0u;
+    s_srv.strm.preread_active = 0u;
+    gal_timer_cb(0, s_mock_tick_ms + GAL_CLIENT_IDLE_TIMEOUT_MS + 100u);
+    assert(s_srv.conn_id == -1 && s_mock_tcp_closed_last == 3);
+
+    /* 4B. TCP fallback pump refreshes last_activity_ms so >20s transfers don't disconnect */
+    on_tcp_accept(0, 10, 31, 0x0236A8C0u, 50031u);
+    s_srv.last_activity_ms = s_mock_tick_ms;
+    s_mock_tick_ms += 25000u;
+    static uint8_t fake_tcp_buf[64];
+    uint8_t *saved_tx_buf0 = s_srv.strm.tx_buf[0];
+    s_srv.strm.mode = GAL_STREAM_ASSET_RUN;
+    s_srv.strm.xport = GAL_XPORT_TCP;
+    s_srv.strm.tx_slot = 0u;
+    s_srv.strm.tx_buf[0] = fake_tcp_buf;
+    s_srv.strm.filled[0] = sizeof(fake_tcp_buf);
+    s_srv.strm.tcp_sent_off = 0u;
+    s_srv.strm.total_chunks = 1u;
+    s_srv.strm.cur_chunk = 0u;
+    gal_stream_pump_tcp();
+    s_srv.strm.tx_buf[0] = saved_tx_buf0;
+    assert(s_srv.last_activity_ms == s_mock_tick_ms);
+    gal_drop_client(1);
+
+    /* 5. Un-hello'd ghost client cannot block cross-IP reconnect even within GAL_ACTIVE_PROTECT_MS */
+    s_mock_tcp_closed_last = -1;
+    on_tcp_accept(0, 10, 4, 0x0236A8C0u, 50004u);
+    s_srv.client_hello = 0u;
+    s_srv.last_activity_ms = s_mock_tick_ms;
+    on_tcp_accept(0, 10, 5, 0x0336A8C0u, 50005u);
+    assert(s_srv.conn_id == 5 && s_mock_tcp_closed_last == 4);
+
+    /* 6. Hello'd active client protected while busy or within GAL_ACTIVE_PROTECT_MS, replaceable after */
+    s_srv.client_hello = 1u;
+    s_srv.last_activity_ms = s_mock_tick_ms;
+    on_tcp_accept(0, 10, 6, 0x0436A8C0u, 50006u);
+    assert(s_srv.conn_id == 5); /* rejected */
+    s_mock_tick_ms += GAL_ACTIVE_PROTECT_MS + 100u;
+    s_srv.scan_active = 1u;
+    on_tcp_accept(0, 10, 6, 0x0436A8C0u, 50006u);
+    assert(s_srv.conn_id == 5); /* still rejected while busy */
+    s_srv.scan_active = 0u;
+    on_tcp_accept(0, 10, 6, 0x0436A8C0u, 50006u);
+    assert(s_srv.conn_id == 6 && s_mock_tcp_closed_last == 5);
+
+    gal_stop_service(0);
+    assert(s_mock_tcp_closed_last == 6);
+    printf("[PASS] 8. galios AP reconciliation, IP-switch/down client drop & idle ghost watchdog\n");
+}
+
+static int s_mock_pwr_rc = S5_PWR_OK;
+static uint8_t s_mock_pwr_in_stb = 0u;
+static int s_mock_pwr_sleep_cnt = 0;
+static int s_mock_pwr_wake_cnt = 0;
+static int mock_pwr_sleep(uint32_t mode, uint32_t flags) {
+    (void)mode; (void)flags;
+    s_mock_pwr_sleep_cnt++;
+    if (s_mock_pwr_rc == S5_PWR_OK) s_mock_pwr_in_stb = 1u;
+    return s_mock_pwr_rc;
+}
+static int mock_pwr_wake(void) {
+    s_mock_pwr_wake_cnt++;
+    if (s_mock_pwr_rc == S5_PWR_OK) s_mock_pwr_in_stb = 0u;
+    return s_mock_pwr_rc;
+}
+static int mock_pwr_get_state(S5PwrState *out) {
+    out->fp_ok = 1u; out->in_standby = s_mock_pwr_in_stb; out->eco_state = s_mock_pwr_in_stb ? 2u : 1u; out->can_standby = 1u;
+    return S5_PWR_OK;
+}
+static const S5SysSvc s_mock_sys_pwr = {
+    .version = 4u,
+    .struct_size = (uint32_t)sizeof(S5SysSvc),
+    .pwr_sleep = mock_pwr_sleep,
+    .pwr_wake_standby = mock_pwr_wake,
+    .pwr_get_state = mock_pwr_get_state,
+};
+
+static void test_galios_standby(void) {
+    mock_reset_all();
+    setup_plugin_api();
+    s_mock_pwr_rc = S5_PWR_OK; s_mock_pwr_in_stb = 0u;
+    s_mock_pwr_sleep_cnt = 0; s_mock_pwr_wake_cnt = 0;
+    s_sys_pwr = 0;
+    assert(gal_has_standby_api() == 0);
+    assert(gal_start_service(0) == 0);
+    on_tcp_accept(0, 10, 1, 0x0236A8C0u, 50001u);
+    s_srv.client_hello = 1u;
+
+    /* Unsupported when s_sys_pwr == NULL */
+    uint8_t req_on[4] = { 1u, 0u, 0u, 0u };
+    s_mock_tx_wire_len = 0u;
+    gal_handle_set_standby(7u, req_on, sizeof(req_on));
+    assert(s_mock_tx_wire_len == GAL_FRAME_HDR_SZ + 4u && s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_UNSUP);
+
+    /* Bind v4 power service */
+    s_sys_pwr = &s_mock_sys_pwr;
+    assert(gal_has_standby_api() == 1);
+
+    /* Deferred HELLO standby cancelled by a subsequent HELLO without ENTER_STANDBY */
+    s_store.slots[0].scanned = 1u; s_store.slots[1].scanned = 1u;
+    uint8_t h1[8] = { 1u, 0u, 0u, 0u, GAL_CLI_F_ENTER_STANDBY, 0u, 0u, 0u };
+    gal_handle_hello(1u, h1, sizeof(h1));
+    uint32_t armed_gen = s_srv.standby_gen;
+    uint8_t h2[8] = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    gal_handle_hello(2u, h2, sizeof(h2));
+    assert(s_srv.standby_gen != armed_gen);
+    gal_hello_standby_job((void *)(uintptr_t)armed_gen);
+    assert(s_mock_pwr_sleep_cnt == 0);
+
+    /* Explicit HELLO with ENTER_STANDBY runs when generation matches */
+    gal_handle_hello(3u, h1, sizeof(h1));
+    uint32_t live_gen = s_srv.standby_gen;
+    gal_hello_standby_job((void *)(uintptr_t)live_gen);
+    assert(s_mock_pwr_sleep_cnt == 1 && s_srv.standby_owned == 1u && s_mock_pwr_in_stb == 1u);
+    s_mock_pwr_sleep_cnt = 0; s_mock_pwr_in_stb = 0u; s_srv.standby_owned = 0u;
+
+    s_mock_tx_wire_len = 0u;
+    gal_handle_set_standby(8u, req_on, sizeof(req_on));
+    assert(s_mock_pwr_sleep_cnt == 1 && s_srv.standby_owned == 1u && s_mock_pwr_in_stb == 1u);
+    assert(s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_OK && s_mock_tx_wire[GAL_FRAME_HDR_SZ + 1u] == 1u);
+
+    /* Status reports GAL_STAT_F_STANDBY */
+    s_mock_tx_wire_len = 0u;
+    gal_handle_poll_status(9u);
+    assert((gal_rd_u32le(s_mock_tx_wire + GAL_FRAME_HDR_SZ + 12u) & GAL_STAT_F_STANDBY) != 0u);
+
+    /* Error mapping: UI_OPEN / NOT_LV / FP */
+    s_mock_pwr_rc = S5_PWR_ERR_UI_OPEN;
+    s_mock_tx_wire_len = 0u;
+    gal_handle_set_standby(10u, req_on, sizeof(req_on));
+    assert(s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_BUSY && s_mock_tx_wire[GAL_FRAME_HDR_SZ + 2u] == 3u);
+    s_mock_pwr_rc = S5_PWR_ERR_FP;
+    s_mock_tx_wire_len = 0u;
+    gal_handle_set_standby(11u, req_on, sizeof(req_on));
+    assert(s_mock_tx_wire[GAL_FRAME_HDR_SZ] == GAL_ST_ERR_UNSUP && s_mock_tx_wire[GAL_FRAME_HDR_SZ + 2u] == 2u);
+
+    /* Stop service wakes standby owned by galios */
+    s_mock_pwr_rc = S5_PWR_OK;
+    gal_stop_service(0);
+    assert(s_mock_pwr_wake_cnt == 1 && s_srv.standby_owned == 0u && s_mock_pwr_in_stb == 0u);
+    s_sys_pwr = 0;
+    printf("[PASS] 9. galios standby API, HELLO gen cancel, error mapping & stop-wake\n");
+}
+
 int main(void) {
     test_proto_and_exif();
     test_rw2_and_fuzz();
@@ -1172,6 +1375,8 @@ int main(void) {
     test_live_sync();
     test_galios_svc();
     test_galios_ble_standalone();
+    test_galios_wifi_and_client_recovery();
+    test_galios_standby();
     printf("ALL GALIOS HOST TESTS PASSED!\n");
     return 0;
 }

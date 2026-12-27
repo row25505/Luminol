@@ -13,6 +13,7 @@
 #include "s5_bt_abi.h"
 #include "s5_ble_bus_abi.h"
 #include "s5_sched_abi.h"
+#include "s5_pwr_abi.h"
 
 /* ============================================================================
  * Luminol ABI v3 Modular Service Registry (s5_service_abi.h)
@@ -63,6 +64,13 @@ typedef struct {
     int      (*plugin_hot_run)(const uint8_t *s5p_buf, uint32_t s5p_len, const char *arg,
                                char *out_buf, uint32_t out_cap, int32_t *out_rc);
     const struct S5PluginLedger *(*plugin_get_ledger)(void);
+    /* v4 extensions (Core power/sleep & standby keep-awake API)
+     * Task-context ONLY: NEVER call pwr_sleep / pwr_wake_standby / pwr_keep_awake
+     * from an ISR or S5_DEINIT_POWER_OFF! */
+    int      (*pwr_sleep)(uint32_t mode, uint32_t flags);
+    int      (*pwr_wake_standby)(void);
+    void     (*pwr_keep_awake)(int preserve_standby);
+    int      (*pwr_get_state)(S5PwrState *out_state);
 } S5SysSvc;
 
 /* --- 2. Unified Cooperative Scheduler & Deferred Work --- */

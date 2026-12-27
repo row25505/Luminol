@@ -16,6 +16,7 @@
 #include "s5_sched_abi.h"
 #include "s5_cpu3.h"
 #include "s5_wifi_ui.h"
+#include "s5_pwr_abi.h"
 
 #define CORE_MAGIC              0x33524F43u /* "COR3" */
 #define VA_UNSAFE_PCREL_SITE    0x06832924u /* Real stock cbz r0 -> MUST reject (-5) */
@@ -46,7 +47,7 @@ static void core_cold_reboot(void);
  * ============================================================================ */
 
 static const S5SysSvc g_svc_sys = {
-    .version           = 3u,
+    .version           = 4u,
     .struct_size       = (uint32_t)sizeof(S5SysSvc),
     .dcache_clean      = s5_dcache_clean,
     .dcache_clean_inv  = s5_dcache_clean_inv,
@@ -63,6 +64,10 @@ static const S5SysSvc g_svc_sys = {
     .plugin_unload     = s5_plugin_unload,
     .plugin_hot_run    = s5_plugin_hot_run,
     .plugin_get_ledger = s5_plugin_get_ledger,
+    .pwr_sleep         = s5_pwr_sleep,
+    .pwr_wake_standby  = s5_pwr_wake_standby,
+    .pwr_keep_awake    = s5_pwr_keep_awake,
+    .pwr_get_state     = s5_pwr_get_state,
 };
 
 static const S5SchedSvc g_svc_sched = {
@@ -575,6 +580,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_key_init();
     s5_net_init();
     s5_sched_init();
+    s5_pwr_init();
     s5_ble_bus_init();
     s5_cpu3_init(env);
     core_register_services();

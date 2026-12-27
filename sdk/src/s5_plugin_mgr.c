@@ -12,6 +12,7 @@
  *   6. 3-Segment Best-Fit Coalescing Free-Span Allocator (zero-malloc, zero middle-hole leaks).
  */
 #include "s5_plugin_abi.h"
+#include "s5_pwr_abi.h"
 #include "s5_sched_abi.h"
 #include "s5_ui_abi.h"
 #include "s5_sdk.h"
@@ -268,6 +269,7 @@ static void plg_release_all_owners(int32_t slot, uint32_t *out_removed_hooks) {
     (void)s5_service_release_owner(slot);
     s5_service_release_consumer(slot);
     (void)s5_sched_release_owner(slot);
+    s5_pwr_release_owner(slot);
     s5_ble_bus_release_owner(slot);
     s5_net_release_owner(slot);
     s5_key_release_owner(slot);
@@ -953,8 +955,9 @@ static int plg_unload_slot_internal(uint32_t slot, int keep_mem_reservation,
             if (s5_service_try_release_owner((int32_t)slot) != S5_OK)
                 return S5_ERR_BUSY;
 
-            /* 1. Detach Sched/BLE-Bus/Net/BT/Key/Photo/UI/Hooks FIRST so no new callbacks can enter */
+            /* 1. Detach Sched/Pwr/BLE-Bus/Net/BT/Key/Photo/UI/Hooks FIRST so no new callbacks can enter */
             (void)s5_sched_release_owner((int32_t)slot);
+            s5_pwr_release_owner((int32_t)slot);
             s5_ble_bus_release_owner((int32_t)slot);
             s5_net_release_owner((int32_t)slot);
             s5_key_release_owner((int32_t)slot);

@@ -572,6 +572,7 @@ def main() -> None:
     print("\n--- [Gate 2] Tier 1 Host-Native Unit Tests (Hooks + KV Store + UI Framework + Live Refresh) ---")
     host_test_srcs = [
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c"),
+        str(DEVKIT_ROOT / "sdk" / "src" / "s5_pwr.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c"),
         str(DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c"),
@@ -717,6 +718,7 @@ def main() -> None:
             args.arm_bin,
             [
                 DEVKIT_ROOT / "sdk" / "src" / "s5_sdk_core.c",
+                DEVKIT_ROOT / "sdk" / "src" / "s5_pwr.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_hook.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_kv.c",
                 DEVKIT_ROOT / "sdk" / "src" / "s5_heap.c",
@@ -865,6 +867,7 @@ def main() -> None:
                     "s5_heap_init", "s5_heap_alloc", "s5_heap_free", "s5_heap_get_stats", "s5_heap_shutdown",
                     "s5_net_set_enabled", "s5_net_poll", "s5_ssh_core_set_enabled",
                     "s5_log_is_enabled", "s5_log_set_enabled", "s5_log_flush_sd",
+                    "s5_pwr_sleep", "s5_pwr_wake_standby", "s5_pwr_keep_awake", "s5_pwr_get_state",
                 )
                 if k in mod_syms
             },

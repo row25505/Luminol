@@ -312,7 +312,49 @@ void     s5_fw_vg_getfv(uint32_t p, int32_t c, uint32_t *v) { (void)p; if (v) fo
 void     s5_fw_vg_clear(int32_t x, int32_t y, int32_t w, int32_t h) { (void)x; (void)y; (void)w; (void)h; }
 void     s5_fw_commit_ui(void) { v_commit_calls++; }
 void     s5_fw_key_dispatch(uint32_t *ev) { (void)ev; }
-int      s5_fw_phys_key_gate(void) { return 0; }
+static int v_phys_key_gate_ret = 0;
+int      s5_fw_phys_key_gate(void) { return v_phys_key_gate_ret; }
+
+/* Mock Eco/Sleep/Standby firmware globals & hooks */
+volatile uint8_t  s5_var_eco_state_mock[4] = { 1u, 1u, 1u, 0u };
+volatile uint32_t s5_var_poff_reason_mock  = 0u;
+volatile uint32_t s5_var_phys_pwr_sw_mock  = 1u;
+
+static uint32_t v_eco_can_sleep_ret   = 9u;
+static uint32_t v_eco_busy_ret        = 0u;
+static uint32_t v_eco_timer_stop_cnt  = 0u;
+static uint32_t v_eco_timer_stop_last = 0u;
+static uint32_t v_eco_timer_rst_cnt   = 0u;
+static uint32_t v_eco_5min_rst_cnt    = 0u;
+static uint32_t v_disp_mon_off_cnt    = 0u;
+static uint32_t v_disp_mon_off_last_e = 0u;
+static uint32_t v_disp_mon_off_last_m = 0u;
+static uint32_t v_lv_standby_cnt      = 0u;
+static uint32_t v_eco_ps_lvf_cnt      = 0u;
+static uint32_t v_eco_key_sleep_cnt   = 0u;
+
+void     s5_fw_eco_timer_reset(void) {
+    v_eco_timer_rst_cnt++;
+    if (s5_var_eco_state_mock[0] == 2u)
+        s5_var_eco_state_mock[0] = 0u;
+}
+void     s5_fw_eco_5min_reset(void) { v_eco_5min_rst_cnt++; }
+uint32_t s5_fw_eco_can_sleep(uint32_t mode, uint32_t flag) { (void)mode; (void)flag; return v_eco_can_sleep_ret; }
+void     s5_fw_eco_fsm_step(void) {}
+void     s5_fw_eco_ps_lvf_sleep(void) { v_eco_ps_lvf_cnt++; s5_var_eco_state_mock[0] = 5u; }
+uint32_t s5_fw_eco_is_mon_off(void) {
+    return (s5_var_eco_state_mock[0] == 2u && s5_var_eco_state_mock[1] != 0u) ? 1u : 0u;
+}
+void     s5_fw_eco_key_sleep_req(void) { v_eco_key_sleep_cnt++; s5_var_eco_state_mock[0] = 4u; }
+void     s5_fw_eco_timer_stop(uint32_t timer_id) { v_eco_timer_stop_cnt++; v_eco_timer_stop_last = timer_id; }
+uint32_t s5_fw_eco_busy_check(void) { return v_eco_busy_ret; }
+void     s5_fw_disp_sleep_suppress(uint32_t enable, uint32_t mask) { (void)enable; (void)mask; }
+void     s5_fw_disp_mon_off_set(uint32_t enable, uint32_t mask) {
+    v_disp_mon_off_cnt++; v_disp_mon_off_last_e = enable; v_disp_mon_off_last_m = mask;
+}
+void     s5_fw_lv_standby_enter(void) { v_lv_standby_cnt++; }
+void     s5_fw_lv_standby_exit(void) {}
+void     s5_fw_poff_request(uint32_t reason_mask) { s5_var_poff_reason_mock |= reason_mask; }
 int      s5_fw_lv_style_gate(uint32_t s) { return s == 0x0Bu; }
 int32_t  s5_fw_rtos_dly_tsk(uint32_t ms) { (void)ms; return 0; }
 void     s5_fw_sha256(const void *d, uint32_t l, uint8_t *o) { (void)d; (void)l; memset(o, 0, 32); }
@@ -1487,7 +1529,7 @@ static const S5SysSvc s_test_sys_v1 = {
 
 static const S5SysSvc s_test_sys_v2 = {
     .version          = 2u,
-    .struct_size      = (uint32_t)sizeof(S5SysSvc),
+    .struct_size      = (uint32_t)(offsetof(S5SysSvc, log_flush) + sizeof(((S5SysSvc *)0)->log_flush)),
     .dcache_clean     = s5_dcache_clean,
     .dcache_clean_inv = s5_dcache_clean_inv,
     .icache_sync_smp  = s5_icache_sync_smp,
@@ -6256,6 +6298,31 @@ static void bb_inject_att_write(uint16_t handle, uint16_t attr_hnd, const uint8_
     s5_ble_bus_test_inject_hci(pkt, 12u + (uint32_t)plen);
 }
 
+static void bb_inject_bt_status(S5NetShmHdr *hdr, const S5BtStatus *st) {
+    uint8_t *rx = s_mock_net_shm + S5_NET_RX_RING_OFF;
+    uint32_t cap = hdr->rx_cap;
+    S5NetFrameHdr fh;
+    fh.type   = S5_NET_MSG_BT_STATUS;
+    fh.len    = (uint16_t)sizeof(*st);
+    fh.handle = 0;
+    uint32_t pos = hdr->rx_head;
+    for (uint32_t i = 0u; i < sizeof(fh); ++i) {
+        rx[pos] = ((const uint8_t *)&fh)[i];
+        pos = (pos + 1u) % cap;
+    }
+    for (uint32_t i = 0u; i < sizeof(*st); ++i) {
+        rx[pos] = ((const uint8_t *)st)[i];
+        pos = (pos + 1u) % cap;
+    }
+    uint32_t pad = ((uint32_t)sizeof(*st) + 3u) & ~3u;
+    for (uint32_t i = (uint32_t)sizeof(*st); i < pad; ++i) {
+        rx[pos] = 0u;
+        pos = (pos + 1u) % cap;
+    }
+    hdr->rx_head = pos;
+    (void)s5_net_poll();
+}
+
 static void test_bt_lease_and_ble_bus(void) {
     s5_cpu3_host_reset();
     memset(s_mock_net_shm, 0, sizeof(s_mock_net_shm));
@@ -6402,6 +6469,98 @@ static void test_bt_lease_and_ble_bus(void) {
     s5_ble_bus_test_tick(5500u);
     bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
     assert(wifi_cnt >= 1u);
+    /* Complete fallback 2.4G AP startup after 3.5s settle before testing external wlan0 switch */
+    s5_ble_bus_test_tick(9500u);
+    att_len = 0u;
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 21u && att[3] == 1u && att[4] == 2u /* AP_READY */ && att[6] == 2u /* 2.4G */);
+
+    /* 3B. Unsolicited WIFI_CTRL change notify (STA_READY -> OFF) and silent when unchanged */
+    hdr->wifi_up = 1u; hdr->ipv4_be = 0x2D01A8C0u;
+    memcpy(hdr->if_name, "wlan0", 6u);
+    /* Advance fallback AP start window (>= 4s) so stale wifi_fb_ap_owned reconciles to STA_READY */
+    att_len = 0u;
+    s5_ble_bus_test_tick(10000u);
+    s5_ble_bus_test_tick(10500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 19u && att[3] == 1u && att[4] == 3u /* STA_READY */);
+
+    /* Same Wi-Fi state must NOT spam unsolicited notifications */
+    att_len = 0u;
+    s5_ble_bus_test_tick(11000u);
+    s5_ble_bus_test_tick(11500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len == 0u);
+
+    /* Wi-Fi drops externally -> pushes unsolicited OFF notification */
+    hdr->wifi_up = 0u; hdr->ipv4_be = 0u; hdr->if_name[0] = '\0';
+    att_len = 0u;
+    s5_ble_bus_test_tick(12000u);
+    s5_ble_bus_test_tick(12500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 19u && att[3] == 1u && att[4] == 0u /* OFF */);
+
+    /* 3B-2. Fallback AP 5G -> 2.4G band switch survives transient wifi_up=0 during wifi_starting */
+    hdr->wifi_up = 1u; hdr->ipv4_be = 0x0136A8C0u;
+    memcpy(hdr->if_name, "ap0", 4u);
+    s5_ble_bus_test_tick(13000u);
+    const uint8_t nat_2g[4] = { 1u, 0x02u, 0x00u, 5u }; /* START_AP_2G */
+    bb_inject_att_write(0x0040u, 0x0019u, nat_2g, 4u);
+    wifi_cnt = 0u;
+    s5_ble_bus_test_tick(13500u); /* sends MODE_AP(ch=6), old ap0 still up */
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(wifi_cnt >= 1u);
+    /* Simulate old ap0 tearing down transiently while starting 2.4G */
+    hdr->wifi_up = 0u; hdr->ipv4_be = 0u; hdr->if_name[0] = '\0';
+    s5_ble_bus_test_tick(14000u);
+    /* New 2.4G ap0 comes up after settle */
+    hdr->wifi_up = 1u; hdr->ipv4_be = 0x0136A8C0u;
+    memcpy(hdr->if_name, "ap0", 4u);
+    att_len = 0u;
+    s5_ble_bus_test_tick(17500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len >= 21u && att[3] == 1u && att[4] == 2u /* AP_READY */ && att[6] == 2u /* 2.4G */);
+
+    /* 3B-3. Reconnect with prior odd wifi_poll_div must NOT emit unsolicited notify on first refresh tick */
+    const uint8_t hci_disc_1[7] = { 0x04u, 0x05u, 0x04u, 0x00u, 0x40u, 0x00u, 0x13u };
+    s5_ble_bus_test_inject_hci(hci_disc_1, 7u);
+    const uint8_t hci_conn_2[22] = {
+        0x04u, 0x3Eu, 0x13u, 0x01u, 0x00u, 0x40u, 0x00u, 0x01u, 0x01u,
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x18u, 0x00u, 0x00u, 0x00u, 0x90u, 0x01u, 0x00u
+    };
+    s5_ble_bus_test_inject_hci(hci_conn_2, 22u);
+    att_len = 0u;
+    s5_ble_bus_test_tick(18000u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(att_len == 0u);
+
+    /* 3C. /dev/stpbt loss while connected resets GATT link & fires DISCONNECTED; repeated ready=0 echoes back off to 10s */
+    S5BtStatus st_drop;
+    memset(&st_drop, 0, sizeof(st_drop));
+    st_drop.ready    = 0u;
+    st_drop.last_err = S5_BT_ERR_OPEN_STPBT;
+    bb_inject_bt_status(hdr, &st_drop);
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.connected == 0u && li.bus_active == 1u);
+    assert(s_bb_last_link_ev == S5_BLE_EV_DISCONNECTED);
+
+    st_drop.last_err = S5_BT_ERR_BUSY;
+    bb_inject_bt_status(hdr, &st_drop);
+    uint32_t rt = 18500u;
+    for (int i = 0; i < 6; ++i) {
+        rt += 3500u;
+        s5_ble_bus_test_tick(rt);
+        bb_inject_bt_status(hdr, &st_drop);
+    }
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    /* After 6 retries, backoff is 10s: +3500ms must NOT retry, +10500ms MUST retry */
+    bt_cnt = 0u;
+    s5_ble_bus_test_tick(rt + 3500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(bt_cnt == 0u);
+    assert(s5_ble_bus_get_link_info(&li) == S5_NET_OK && li.bus_active == 1u);
+    s5_ble_bus_test_tick(rt + 10500u);
+    bb_drain_tx_ring(hdr, att, &att_len, &wifi_cnt, &bt_cnt);
+    assert(bt_cnt >= 1u);
 
     /* 4. Unloading owner 1 keeps bus alive (owner 2 still active); unloading owner 2 stops bus */
     s5_ble_bus_release_owner(1);
@@ -6418,7 +6577,159 @@ static void test_bt_lease_and_ble_bus(void) {
     printf("[PASS] S5_SVC_BT v2 Lease Arbitration + Core S5_SVC_BLEBUS Router & EP_WIFI\n");
 }
 
+static void test_pwr_core_api(void) {
+    s5_pwr_test_reset();
+    s5_var_eco_state_mock[0] = 1u;
+    s5_var_eco_state_mock[1] = 0u; /* Native Auto-LVF-Off disabled */
+    s5_var_eco_state_mock[2] = 1u;
+    s5_var_eco_state_mock[3] = 0u;
+    s5_var_poff_reason_mock  = 0u;
+    s5_var_phys_pwr_sw_mock  = 1u;
+    v_phys_key_gate_ret      = 0;
+    v_eco_can_sleep_ret      = 9u;
+    v_eco_busy_ret           = 0u;
+    v_eco_timer_stop_cnt = v_eco_timer_stop_last = 0u;
+    v_eco_timer_rst_cnt  = v_eco_5min_rst_cnt    = 0u;
+    v_disp_mon_off_cnt   = v_disp_mon_off_last_e = v_disp_mon_off_last_m = 0u;
+    v_lv_standby_cnt     = v_eco_ps_lvf_cnt      = v_eco_key_sleep_cnt   = 0u;
+
+    /* Ensure LiveView shooting state & UI closed */
+    s5_ui_close(0);
+    s5_key_test_set_screen(0x1001u, 1u, 0u, 1u, 1u, 0u, 1u);
+
+    /* Invalid mode, flags != 0, & null state rejected */
+    assert(s5_pwr_sleep(99u, 0u) == S5_PWR_ERR_INVAL);
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 1u) == S5_PWR_ERR_INVAL);
+    assert(s5_pwr_get_state(0) == S5_PWR_ERR_INVAL);
+
+    /* FP failure blocks sleep, wake, and keep_awake (no firmware calls!) */
+    s5_pwr_test_set_fp_ok(0);
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_FP);
+    assert(s5_pwr_wake_standby() == S5_PWR_ERR_FP);
+    s5_pwr_keep_awake(0);
+    assert(v_eco_timer_rst_cnt == 0u && v_eco_5min_rst_cnt == 0u);
+    s5_pwr_test_set_fp_ok(1);
+
+    S5PwrState st;
+    assert(s5_pwr_get_state(&st) == S5_PWR_OK);
+    assert(st.fp_ok == 1u && st.in_standby == 0u && st.can_standby == 1u);
+
+    /* Safety gates when awake */
+    s5_var_phys_pwr_sw_mock = 0u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_POFF);
+    s5_var_phys_pwr_sw_mock = 1u;
+    s5_var_poff_reason_mock = 0x08u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_POFF);
+    s5_var_poff_reason_mock = 0u;
+
+    s5_var_eco_state_mock[0] = 5u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_ALREADY);
+    assert(s5_pwr_wake_standby() == S5_PWR_ERR_ALREADY);
+    /* Eco FSM states 3 (PRE_MON_OFF) and 4 (DELAY_5S) rejected cleanly */
+    s5_var_eco_state_mock[0] = 3u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_BUSY);
+    assert(s5_pwr_get_state(&st) == S5_PWR_OK && st.can_standby == 0u);
+    s5_var_eco_state_mock[0] = 4u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_BUSY);
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_IMM, 0u) == S5_PWR_ERR_BUSY);
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_5S, 0u) == S5_PWR_ERR_ALREADY);
+    assert(s5_pwr_get_state(&st) == S5_PWR_OK && st.can_standby == 0u);
+    s5_var_eco_state_mock[0] = 1u;
+
+    v_eco_busy_ret = 1u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_BUSY);
+    v_eco_busy_ret = 0u;
+
+    v_eco_can_sleep_ret = 0u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_BLOCKED);
+    v_eco_can_sleep_ret = 9u;
+
+    s5_key_test_set_screen(0x7001u, 1u, 0u, 0u, 1u, 0u, 1u); /* Menu */
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_NOT_LV);
+    s5_key_test_set_screen(0x1001u, 1u, 0u, 1u, 1u, 0u, 1u);
+
+    /* UI-open check */
+    s5_ui_init();
+    S5UiHandle pg = s5_ui_create_page("pwr.t", 0x54525750u);
+    assert(pg >= 0);
+    s5_ui_open(pg);
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_ERR_UI_OPEN);
+    s5_ui_close(0);
+
+    /* Normal standby entry forces state[0]=2, state[1]=1, blanks monitor & enters LV standby */
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_OK);
+    assert(s5_var_eco_state_mock[0] == 2u && s5_var_eco_state_mock[1] == 1u);
+    assert(v_eco_timer_stop_cnt == 1u && v_eco_timer_stop_last == 1u);
+    assert(v_disp_mon_off_cnt == 1u && v_disp_mon_off_last_e == 1u && v_disp_mon_off_last_m == 2u);
+    assert(v_lv_standby_cnt == 1u);
+
+    assert(s5_pwr_get_state(&st) == S5_PWR_OK);
+    assert(st.in_standby == 1u && st.can_standby == 1u);
+
+    /* Idempotent standby re-entry succeeds even if display-off drops LiveView & gate */
+    s5_key_test_set_screen(0x1001u, 1u, 0u, 0u, 0u, 1u, 1u);
+    v_eco_can_sleep_ret = 0u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_OK);
+    assert(v_eco_timer_stop_cnt == 2u && v_lv_standby_cnt == 1u);
+    v_eco_can_sleep_ret = 9u;
+
+    /* keep_awake(1) in standby MUST NOT call s5_fw_eco_timer_reset() */
+    s5_pwr_keep_awake(1);
+    assert(v_eco_timer_rst_cnt == 0u);
+    assert(v_eco_timer_stop_cnt == 3u && v_eco_5min_rst_cnt == 1u);
+
+    /* keep_awake(1) respects physical key gate */
+    v_phys_key_gate_ret = 1;
+    s5_pwr_keep_awake(1);
+    assert(v_eco_timer_stop_cnt == 3u && v_eco_5min_rst_cnt == 1u);
+    v_phys_key_gate_ret = 0;
+
+    /* Wake standby fails with BUSY when eco_busy_check() != 0 */
+    v_eco_busy_ret = 1u;
+    assert(s5_pwr_wake_standby() == S5_PWR_ERR_BUSY);
+    assert(v_eco_timer_rst_cnt == 0u && s5_var_eco_state_mock[0] == 2u);
+    v_eco_busy_ret = 0u;
+
+    /* Wake standby clears eco_state via eco_timer_reset(); second wake is a no-op */
+    assert(s5_pwr_wake_standby() == S5_PWR_OK);
+    assert(v_eco_timer_rst_cnt == 1u && s5_var_eco_state_mock[0] == 0u);
+    assert(s5_pwr_wake_standby() == S5_PWR_OK);
+    assert(v_eco_timer_rst_cnt == 1u);
+
+    /* Plugin-unload ownership wakes standby owned by that slot only */
+    s5_var_eco_state_mock[0] = 1u;
+    s5_key_test_set_screen(0x1001u, 1u, 0u, 1u, 1u, 0u, 1u);
+    s5_pwr_test_set_caller_owner(3);
+    assert(s5_pwr_sleep(S5_PWR_MODE_STANDBY, 0u) == S5_PWR_OK);
+    s5_pwr_release_owner(4); /* wrong owner: stays in standby */
+    assert(s5_var_eco_state_mock[0] == 2u);
+    s5_pwr_release_owner(3); /* owning plugin unloaded: wakes standby */
+    assert(s5_var_eco_state_mock[0] == 0u);
+    s5_pwr_test_set_caller_owner(-1);
+
+    /* keep_awake(1) while awake calls both eco_timer_reset and eco_5min_reset */
+    uint32_t rst_before = v_eco_timer_rst_cnt;
+    uint32_t r5_before  = v_eco_5min_rst_cnt;
+    s5_pwr_keep_awake(1);
+    assert(v_eco_timer_rst_cnt == rst_before + 1u && v_eco_5min_rst_cnt == r5_before + 1u);
+
+    /* SLEEP_IMM and SLEEP_5S dispatch cleanly */
+    s5_key_test_set_screen(0x1001u, 1u, 0u, 1u, 1u, 0u, 1u);
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_IMM, 0u) == S5_PWR_OK);
+    assert(v_eco_ps_lvf_cnt == 1u && s5_var_eco_state_mock[0] == 5u);
+    s5_var_eco_state_mock[0] = 4u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_5S, 0u) == S5_PWR_ERR_ALREADY);
+    s5_var_eco_state_mock[0] = 1u;
+    assert(s5_pwr_sleep(S5_PWR_MODE_SLEEP_5S, 0u) == S5_PWR_OK);
+    assert(v_eco_key_sleep_cnt == 1u && s5_var_eco_state_mock[0] == 4u);
+
+    s5_var_eco_state_mock[0] = 1u;
+    s5_var_eco_state_mock[1] = 1u;
+    printf("[PASS] Core Power / Standby / Keep-Awake API (S5SysSvc v4)\n");
+}
+
 int main(void) {
+    test_pwr_core_api();
     test_hook_engine();
     test_ui_framework();
     test_i18n();

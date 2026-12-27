@@ -46,6 +46,7 @@
 #define GAL_CMD_PING               0x09u
 #define GAL_CMD_DELETE             0x0Au
 #define GAL_CMD_POLL_STATUS        0x0Bu
+#define GAL_CMD_SET_STANDBY        0x0Cu
 
 /* Response / Event types (Camera -> iOS) */
 #define GAL_RSP_HELLO              0x81u
@@ -59,6 +60,7 @@
 #define GAL_RSP_PONG               0x89u
 #define GAL_RSP_DELETE             0x8Au
 #define GAL_RSP_STATUS             0x8Bu
+#define GAL_RSP_STANDBY            0x8Cu
 #define GAL_RSP_ERR                0xFFu
 
 /* Status codes */
@@ -81,10 +83,12 @@
 #define GAL_CAP_EXIF_GPS           (1u << 5)
 #define GAL_CAP_DELETE             (1u << 6)
 #define GAL_CAP_LIVE_SYNC          (1u << 7)
+#define GAL_CAP_STANDBY            (1u << 8)
 
 /* HELLO request flags (Client -> Camera) */
 #define GAL_CLI_F_USE_BUDP         (1u << 0)
 #define GAL_CLI_F_REQ_HIGH_SPEED   (1u << 1)
+#define GAL_CLI_F_ENTER_STANDBY    (1u << 2)
 
 /* Asset kinds for CMD_GET_ASSET */
 #define GAL_ASSET_THUMB            0u /* EXIF IFD1 thumbnail (~10-20 KiB) */
@@ -131,6 +135,7 @@
 #define GAL_STAT_F_SHOT_SETTLING   (1u << 0)
 #define GAL_STAT_F_SCAN_ACTIVE     (1u << 1)
 #define GAL_STAT_F_BUSY            (1u << 2)
+#define GAL_STAT_F_STANDBY         (1u << 3)
 
 /* EXIF metadata presence bitflags */
 #define GAL_EXIF_F_VALID           (1u << 0)
