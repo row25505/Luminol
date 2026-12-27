@@ -10,12 +10,12 @@
  *   - BUDP Data Plane   : S5NetSvc v3 Reliable Bulk-UDP (~8.5 MiB/s lossless)
  *                         with 12B hdr {xfer_id, seq, dlen} + 1460B payload
  *                         and 44B sparse 256-bit SACK.
- *   - TCP Fallback      : EVT_TCP_CHUNK when BUDP is unavailable/disabled.
  *
  * All multi-byte integers are Little-Endian on the wire.
  * ============================================================================ */
 
 #include <stdint.h>
+#include "common/s5_bits.h"
 
 #define GAL_PROTO_VERSION          1u
 #define GAL_TCP_PORT_DEFAULT       5588u
@@ -23,10 +23,8 @@
 
 #define GAL_FRAME_MAGIC            0x314C474Cu /* "LGL1" LE */
 #define GAL_DISC_MAGIC             0x444C474Cu /* "LGLD" LE */
-#define GAL_PUNCH_MAGIC            0x4750474Cu /* "LGPG" LE */
 
 #define GAL_FRAME_HDR_SZ           12u
-#define GAL_MAX_CTRL_PAYLOAD       16384u
 
 /* Chunk sizes: fast 128 KiB first chunk for ~18 ms time-to-first-scanline,
  * then 512 KiB chunks for peak ~8.5 MiB/s double-buffered BUDP throughput. */
@@ -54,8 +52,7 @@
 #define GAL_RSP_THUMB_BATCH        0x83u
 #define GAL_RSP_META               0x84u
 #define GAL_RSP_ASSET_META         0x85u
-#define GAL_EVT_CHUNK_DONE         0x86u /* Optional TCP fallback or error notify */
-#define GAL_EVT_TCP_CHUNK          0x87u /* TCP fallback data chunk */
+#define GAL_EVT_CHUNK_DONE         0x86u /* Mid-stream BUDP error notify */
 #define GAL_RSP_PERF               0x88u
 #define GAL_RSP_PONG               0x89u
 #define GAL_RSP_DELETE             0x8Au
@@ -70,7 +67,6 @@
 #define GAL_ST_ERR_BUSY            3u
 #define GAL_ST_ERR_IO              4u
 #define GAL_ST_ERR_OOM             5u
-#define GAL_ST_ERR_CANCELLED       6u
 #define GAL_ST_ERR_UNSUP           7u
 #define GAL_ST_ERR_PROTECTED       8u /* Refused: file is read-only / locked on camera */
 
@@ -88,7 +84,6 @@
 /* HELLO request flags (Client -> Camera) */
 #define GAL_CLI_F_USE_BUDP         (1u << 0)
 #define GAL_CLI_F_REQ_HIGH_SPEED   (1u << 1)
-#define GAL_CLI_F_ENTER_STANDBY    (1u << 2)
 
 /* Asset kinds for CMD_GET_ASSET */
 #define GAL_ASSET_THUMB            0u /* EXIF IFD1 thumbnail (~10-20 KiB) */
@@ -97,7 +92,6 @@
 #define GAL_ASSET_FULL_RAW         3u /* Original .RW2 (or .MP4/.MOV) */
 
 /* Transport mode reported in RSP_THUMB_BATCH / RSP_ASSET_META */
-#define GAL_XPORT_TCP              0u
 #define GAL_XPORT_BUDP             1u
 
 /* Media item types */
@@ -125,7 +119,6 @@
 /* Wire sizes (fixed, packed LE, verified across C & Swift tests) */
 #define GAL_LIST_ENTRY_WIRE_SZ     48u
 #define GAL_EXIF_WIRE_SZ           196u
-#define GAL_DISC_REQ_SZ            8u
 #define GAL_DISC_RSP_SZ            48u
 #define GAL_DEL_REQ_WIRE_SZ        44u
 #define GAL_DEL_RSP_WIRE_SZ        8u
@@ -187,30 +180,11 @@ typedef struct {
 
 typedef uint8_t s5_gal_exif_sz_check[(sizeof(S5GalExifInfo) == GAL_EXIF_WIRE_SZ) ? 1 : -1];
 
-static inline uint16_t gal_rd_u16le(const uint8_t *p) {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static inline uint32_t gal_rd_u32le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static inline void gal_wr_u16le(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-}
-
-static inline void gal_wr_u32le(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-
-static inline void gal_wr_i32le(uint8_t *p, int32_t v) {
-    gal_wr_u32le(p, (uint32_t)v);
-}
+static inline uint16_t gal_rd_u16le(const uint8_t *p) { return s5_rd_u16le(p); }
+static inline uint32_t gal_rd_u32le(const uint8_t *p) { return s5_rd_u32le(p); }
+static inline void gal_wr_u16le(uint8_t *p, uint16_t v) { s5_wr_u16le(p, v); }
+static inline void gal_wr_u32le(uint8_t *p, uint32_t v) { s5_wr_u32le(p, v); }
+static inline void gal_wr_i32le(uint8_t *p, int32_t v)  { s5_wr_u32le(p, (uint32_t)v); }
 
 static inline void gal_encode_hdr(uint8_t dst[GAL_FRAME_HDR_SZ],
                                   uint8_t type, uint8_t flags,

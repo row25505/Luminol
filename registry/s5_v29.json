@@ -278,12 +278,15 @@
     { "name": "s5_var_sd_mount_drvs",     "domain": "dram_bss",  "addr": "0x08C97CB0", "isa": "data",  "kind": "arr",  "c_type": "volatile uint32_t", "count": 2, "group": "fs" },
     { "name": "s5_var_eco_state",         "domain": "dram_bss",  "addr": "0x08AA0D00", "isa": "data",  "kind": "arr",  "c_type": "volatile uint8_t",  "count": 4, "group": "power" },
     { "name": "s5_var_poff_reason",       "domain": "dram_bss",  "addr": "0x08AA1130", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "power" },
-    { "name": "s5_var_phys_pwr_sw",       "domain": "dram_bss",  "addr": "0x08CA96AC", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "power" }
+    { "name": "s5_var_phys_pwr_sw",       "domain": "dram_bss",  "addr": "0x08CA96AC", "isa": "data",  "kind": "var",  "c_type": "volatile uint32_t", "group": "power" },
+    { "name": "s5_var_disp_mon_mask",     "domain": "dram_bss",  "addr": "0x08AA0CC6", "isa": "data",  "kind": "var",  "c_type": "volatile uint16_t", "group": "power" },
+    { "name": "s5_var_lv_standby",        "domain": "dram_bss",  "addr": "0x08AA68DC", "isa": "data",  "kind": "var",  "c_type": "volatile uint8_t",  "group": "power" }
   ],
   "hooks": [
     { "id": "key_dispatch_call",    "domain": "program",   "addr": "0x064759C6", "kind": "bl_callsite",     "expected_target": "0x06643680" },
     { "id": "ui_heartbeat_call",    "domain": "program",   "addr": "0x06475E62", "kind": "bl_callsite",     "expected_target": "0x06832C1C" },
     { "id": "phys_key_gate_call",   "domain": "program",   "addr": "0x06642F5C", "kind": "bl_callsite",     "expected_target": "0x066BFD22" },
+    { "id": "eye_sensor_sw_call",   "domain": "program",   "addr": "0x06644948", "kind": "bl_callsite",     "expected_target": "0x0664454E", "note": "EVF eye-sensor switch handler BL inside 0x066448FA (returns 1 on state change -> 0x06644B5A eco_timer_reset)" },
     { "id": "online_manual_call",         "domain": "program",   "addr": "0x0685942A", "kind": "bl_callsite",     "expected_target": "0x068A35A6" },
     { "id": "setup_pixel_ref_call",       "domain": "program",   "addr": "0x068596AE", "kind": "bl_callsite",     "expected_target": "0x06825F18" },
     { "id": "fn_lut_select_call",         "domain": "program",   "addr": "0x0686A074", "kind": "bl_callsite",     "expected_target": "0x06465A02" },

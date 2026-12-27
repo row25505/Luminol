@@ -551,12 +551,6 @@ static int gal_store_scan_step(GalStore *st) {
     return 0;
 }
 
-static void gal_store_scan_slot(GalStore *st, uint8_t slot, int force) {
-    if (gal_store_scan_begin(st, slot, force)) {
-        while (gal_store_scan_step(st)) {}
-    }
-}
-
 /* ============================================================================
  * Read-Only Single-Step DCIM Change Probe (1 dir_list per call, <= 4 ms budget)
  * Never mutates items[] or obj_ids! Detects changes across ALL DCF folders.
@@ -729,14 +723,6 @@ static GalItem *gal_store_find_noscan(GalStore *st, uint32_t obj_id) {
     GalItem *it = &sc->items[local - 1u];
     if ((it->flags & GAL_ITEM_F_DELETED) != 0u) return 0;
     return it;
-}
-
-static GalItem *gal_store_find(GalStore *st, uint32_t obj_id) {
-    if (!st || obj_id == 0u) return 0;
-    uint8_t slot = (obj_id > GAL_STORE_SD2_ID_BASE) ? 1u : 0u;
-    GalSlotCache *sc = &st->slots[slot];
-    if (!sc->scanned || !sc->items) gal_store_scan_slot(st, slot, 0);
-    return gal_store_find_noscan(st, obj_id);
 }
 
 /* Ultra-safe verified unlink:
@@ -997,7 +983,7 @@ static uint32_t gal_store_probe_and_thumb_ex(GalStore *st, uint32_t obj_id,
                                              uint8_t *out_thumb, uint32_t thumb_cap,
                                              int check_thumb_cache) {
     if (!st || !st->api || !st->api->file_open) return 0u;
-    GalItem *it = gal_store_find(st, obj_id);
+    GalItem *it = gal_store_find_noscan(st, obj_id);
     if (!it) return 0u;
 
     /* Fast path: check caches first */

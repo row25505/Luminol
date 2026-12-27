@@ -5,7 +5,7 @@ Tests the compiled ARMv7 Thumb-2 S5_DK.BIN + galios.s5p against decrypted MC801 
 03_program.bin + 05_postboot1.bin + 07_postboot3.bin in QEMU (-M none -cpu cortex-a7):
 
   1. ABI v3 (S5P3) Boot: on_register + on_config_ready complete with status=0, rc=0,
-     UI tab & 8 items registered, zero overhead when OFF (0 timers, 0 net ref, 0 heap slabs).
+     UI tab & 9 items registered, zero overhead when OFF (0 timers, 0 net ref, 0 heap slabs).
   2. Standalone AP credential generation & UI formatters (ui_fmt_addr / ui_fmt_ap_info /
      ui_fmt_client / ui_fmt_stats) execute cleanly in real ARMv7 Thumb-2 with zero crash.
   3. DevLink Hot-Unload (S5_DEINIT_UNLOAD via s5_plugin_unload) + Power-Off
@@ -67,6 +67,7 @@ def main() -> None:
     pwr_sleep_fn = (int(syms["s5_pwr_sleep"], 16) if "s5_pwr_sleep" in syms else core_syms["s5_pwr_sleep"]) | 1
     pwr_wake_fn = (int(syms["s5_pwr_wake_standby"], 16) if "s5_pwr_wake_standby" in syms else core_syms["s5_pwr_wake_standby"]) | 1
     pwr_keep_fn = (int(syms["s5_pwr_keep_awake"], 16) if "s5_pwr_keep_awake" in syms else core_syms["s5_pwr_keep_awake"]) | 1
+    pwr_poll_fn = (int(syms["s5_pwr_poll_tick"], 16) if "s5_pwr_poll_tick" in syms else core_syms["s5_pwr_poll_tick"]) | 1
 
     galios_s5p = args.mods_dir / "galios.s5p"
     assert galios_s5p.is_file(), f"Missing {galios_s5p}"
@@ -127,26 +128,37 @@ def main() -> None:
                 addr_txt = g.rmem(FMT_BUF_VA, 64).split(b"\x00", 1)[0].decode("utf-8", "replace")
                 assert len(addr_txt) > 0, "ui_fmt_addr returned empty string"
 
-                # Toggle s_ap_en=1 and verify ui_fmt_ap_info generates unique non-hardcoded PSK
+                # Verify ui_set_ap(1) is rejected cleanly while Wireless Album is OFF,
+                # and verify ui_fmt_ap_info generates unique non-hardcoded PSK when s_ap_en=1.
                 if "ui_set_ap" in plg_syms and "ui_fmt_ap_info" in plg_syms:
                     set_ap_va = (load_base + plg_syms["ui_set_ap"]) | 1
                     vq.run_thumb(g, set_ap_va, RET_TRAP, {RET_TRAP}, h, r0=0, r1=1, lr=RET_TRAP)
                     g.wmem(FMT_BUF_VA, b"\x00" * 64)
                     fmt_ap_va = (load_base + plg_syms["ui_fmt_ap_info"]) | 1
                     vq.run_thumb(g, fmt_ap_va, RET_TRAP, {RET_TRAP}, h, r0=0, r1=FMT_BUF_VA, r2=64, lr=RET_TRAP)
-                    ap_txt = g.rmem(FMT_BUF_VA, 64).split(b"\x00", 1)[0].decode("utf-8", "replace")
-                    assert ap_txt.startswith("Luminol-S5-") and "12345678" not in ap_txt, f"Bad AP creds: {ap_txt}"
-                    print(f"[PASS] 2. Default OFF (0 overhead) + ARMv7 formatters verified: addr='{addr_txt}', ap='{ap_txt}'")
+                    ap_off_txt = g.rmem(FMT_BUF_VA, 64).split(b"\x00", 1)[0].decode("utf-8", "replace")
+                    assert ap_off_txt == "-", f"Expected '-' when OFF, got: {ap_off_txt}"
+
+                    if "s_ap_en" in plg_syms:
+                        g.wmem(load_base + plg_syms["s_ap_en"], struct.pack("<i", 1))
+                        g.wmem(FMT_BUF_VA, b"\x00" * 64)
+                        vq.run_thumb(g, fmt_ap_va, RET_TRAP, {RET_TRAP}, h, r0=0, r1=FMT_BUF_VA, r2=64, lr=RET_TRAP)
+                        ap_txt = g.rmem(FMT_BUF_VA, 64).split(b"\x00", 1)[0].decode("utf-8", "replace")
+                        g.wmem(load_base + plg_syms["s_ap_en"], struct.pack("<i", 0))
+                        assert ap_txt.startswith("Luminol-S5-") and "12345678" not in ap_txt, f"Bad AP creds: {ap_txt}"
+                        print(f"[PASS] 2. Default OFF (0 overhead) + ARMv7 formatters verified: addr='{addr_txt}', ap='{ap_txt}'")
+                    else:
+                        print(f"[PASS] 2. Default OFF (0 overhead) + ARMv7 formatters verified: addr='{addr_txt}'")
                 else:
                     print(f"[PASS] 2. Default OFF (0 overhead) + ARMv7 addr='{addr_txt}'")
             else:
                 print("[PASS] 2. Symbol-free boot check OK (plg_galios.elf absent)")
 
-            # 3. Core s5_pwr API against real stock 03_program.bin Thumb-2 prologues
-            # Run s5_pwr_get_state FIRST before setting breakpoints on eco/standby funcs
-            # so pwr_check_fp() reads unmodified stock bytes!
+            # 3. Core s5_pwr API against real stock 03_program.bin functions
             pwr_st_va = 0x0A004300
             g.wmem(0x08AA0D00, bytes([1, 0, 1, 0]))
+            g.wmem(0x08AA0CC6, struct.pack("<H", 0))
+            g.wmem(0x08AA68DC, b"\x00")
             g.wmem(0x08CA96AC, struct.pack("<I", 1))
             g.wmem(0x08AA1130, struct.pack("<I", 0))
             g.wmem(0x08A9288C, struct.pack("<H", 0x1001))
@@ -158,7 +170,7 @@ def main() -> None:
             g.wmem(0x08AA0CA7, b"\x01")
             g.wmem(pwr_st_va, b"\x00" * 4)
 
-            eco_calls = {"stop": 0, "mon_off": 0, "lv_stb": 0, "rst": 0, "rst5": 0}
+            eco_calls = {"stop": 0, "mon_off": 0, "mon_on": 0, "lv_stb": 0, "lv_exit": 0, "rst": 0, "rst5": 0, "eye": 0}
             def h_can_sleep(g_: vq.GDB) -> None:
                 g_.wreg(0, 9)
             def h_busy(g_: vq.GDB) -> None:
@@ -166,26 +178,43 @@ def main() -> None:
             def h_stop(g_: vq.GDB) -> None:
                 eco_calls["stop"] += 1
             def h_mon_off(g_: vq.GDB) -> None:
-                eco_calls["mon_off"] += 1
+                en = g_.rreg(0)
+                mask = g_.rreg(1)
+                cur = struct.unpack("<H", g_.rmem(0x08AA0CC6, 2))[0]
+                if en:
+                    cur |= mask
+                    eco_calls["mon_off"] += 1
+                else:
+                    cur &= ~mask & 0xFFFF
+                    eco_calls["mon_on"] += 1
+                g_.wmem(0x08AA0CC6, struct.pack("<H", cur))
             def h_lv_stb(g_: vq.GDB) -> None:
                 eco_calls["lv_stb"] += 1
+                g_.wmem(0x08AA68DC, b"\x01")
+            def h_lv_exit(g_: vq.GDB) -> None:
+                eco_calls["lv_exit"] += 1
+                g_.wmem(0x08AA68DC, b"\x00")
             def h_rst(g_: vq.GDB) -> None:
                 eco_calls["rst"] += 1
-                g_.wmem(0x08AA0D00, bytes([1, 1, 1, 0]))
+                eco = g_.rmem(0x08AA0D00, 2)
+                g_.wmem(0x08AA68DC, b"\x00")
+                if eco[0] == 2 and eco[1] != 0:
+                    cur = struct.unpack("<H", g_.rmem(0x08AA0CC6, 2))[0]
+                    g_.wmem(0x08AA0CC6, struct.pack("<H", cur & ~2))
+                g_.wmem(0x08AA0D00, bytes([0, eco[1], 1, 0]))
             def h_rst5(g_: vq.GDB) -> None:
                 eco_calls["rst5"] += 1
             def h_pgate(g_: vq.GDB) -> None:
                 g_.wreg(0, 0)
+            def h_eye_sensor(g_: vq.GDB) -> None:
+                eco_calls["eye"] += 1
+                g_.wreg(0, 1)
 
-            # Check fp_ok against raw stock firmware FIRST (only stub can_sleep/busy when invoked)
-            # Note: s5_pwr_get_state calls can_sleep/busy ONLY AFTER pwr_check_fp() succeeds,
-            # so temporarily intercepting 0x06844862/0x066ABCDC would patch their prologues!
-            # Instead call s5_pwr_sleep(99, 0) first? No, inval exits before pwr_check_fp.
-            # Read stock bytes directly from memory and verify via s5_pwr_wake_standby() (does not call can_sleep/busy)!
-            _, rc_wake0 = vq.run_thumb(g, pwr_wake_fn, RET_TRAP, {RET_TRAP}, h, lr=RET_TRAP)
-            assert rc_wake0 == 0, f"s5_pwr_wake_standby() FP check failed on real 03_program.bin: rc={rc_wake0}"
+            # Verify s5_pwr_init() patched eye_sensor_sw_call (0x06644948: stock fff7 01fe -> BL hook)
+            eye_stock_bytes = bytes.fromhex("fff701fe")
+            eye_patched = g.rmem(0x06644948, 4)
+            assert eye_patched != eye_stock_bytes, "s5_pwr_init() did not patch 0x06644948 (eye_sensor_sw_call)"
 
-            # Now FP is verified & cached; attach HLE stubs for standby/keep-awake/wake execution
             h_pwr = dict(h)
             h_pwr.update({
                 0x06844862: h_can_sleep,
@@ -193,30 +222,62 @@ def main() -> None:
                 0x06842A8E: h_stop,
                 0x066AE118: h_mon_off,
                 0x0667B842: h_lv_stb,
+                0x0667B8A2: h_lv_exit,
                 0x06844DD4: h_rst,
                 0x066BE4AE: h_rst5,
                 0x066BFD22: h_pgate,
+                0x0664454E: h_eye_sensor,
             })
-            for a in (0x06844862, 0x066ABCDC, 0x06842A8E, 0x066AE118, 0x0667B842, 0x06844DD4, 0x066BE4AE, 0x066BFD22):
+            for a in (0x06844862, 0x066ABCDC, 0x06842A8E, 0x066AE118, 0x0667B842, 0x0667B8A2, 0x06844DD4, 0x066BE4AE, 0x066BFD22, 0x0664454E, 0x0664494C):
                 g.bp(a)
 
+            # 1) Awake: BL at 0x06644948 passes through to 0x0664454E (returns 1)
+            _, rc_eye0 = vq.run_thumb(g, 0x06644948, RET_TRAP, {0x0664494C}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
+            assert rc_eye0 == 1 and eco_calls["eye"] == 1, f"Awake eye sensor failed: rc={rc_eye0} calls={eco_calls}"
+
+            _, rc_wake0 = vq.run_thumb(g, pwr_wake_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
+            assert rc_wake0 == 0, f"s5_pwr_wake_standby() initial no-op failed: rc={rc_wake0}"
+
             _, rc_st = vq.run_thumb(g, pwr_get_state_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
-            fp_ok, in_stb, eco_st, can_stb = g.rmem(pwr_st_va, 4)
-            assert rc_st == 0 and fp_ok == 1 and in_stb == 0 and can_stb == 1, f"Bad pwr_state: rc={rc_st} bytes={(fp_ok, in_stb, eco_st, can_stb)}"
+            in_stb, eco_st, can_stb, _ = g.rmem(pwr_st_va, 4)
+            assert rc_st == 0 and in_stb == 0 and can_stb == 1, f"Bad pwr_state: rc={rc_st} bytes={(in_stb, eco_st, can_stb)}"
 
             _, rc_slp = vq.run_thumb(g, pwr_sleep_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=0, r1=0, lr=RET_TRAP)
             eco_after = g.rmem(0x08AA0D00, 2)
-            assert rc_slp == 0 and eco_after[0] == 2 and eco_after[1] == 1 and eco_calls["mon_off"] == 1 and eco_calls["lv_stb"] == 1, (
-                f"Standby failed: rc={rc_slp} eco={list(eco_after)} calls={eco_calls}"
+            mon_after = struct.unpack("<H", g.rmem(0x08AA0CC6, 2))[0]
+            lv_after = g.rmem(0x08AA68DC, 1)[0]
+            assert rc_slp == 0 and eco_after[0] == 2 and eco_after[1] == 0 and mon_after == 2 and lv_after == 1 and eco_calls["mon_off"] == 1 and eco_calls["lv_stb"] == 1, (
+                f"Standby failed: rc={rc_slp} eco={list(eco_after)} mon={mon_after} lv={lv_after} calls={eco_calls}"
             )
+            # 2) In standby: BL at 0x06644948 MUST return 0 without calling 0x0664454E
+            _, rc_eye1 = vq.run_thumb(g, 0x06644948, RET_TRAP, {0x0664494C}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
+            assert rc_eye1 == 0 and eco_calls["eye"] == 1, f"Standby eye sensor NOT suppressed: rc={rc_eye1} calls={eco_calls}"
+
             # keep_awake(1) in standby must NOT wake display
             vq.run_thumb(g, pwr_keep_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=1, lr=RET_TRAP)
             assert eco_calls["rst"] == 0 and eco_calls["rst5"] == 1 and eco_calls["stop"] == 2, f"keep_awake woke standby: {eco_calls}"
-            # wake restores display cleanly
+
+            # Native wake with eco_state[1]==0: lv_stb drops to 0 while disp_mon_mask==2 -> s5_pwr_poll_tick() completes display wake
+            g.wmem(0x08AA68DC, b"\x00")
+            vq.run_thumb(g, pwr_poll_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
+            mon_polled = struct.unpack("<H", g.rmem(0x08AA0CC6, 2))[0]
+            assert mon_polled == 0 and eco_calls["mon_on"] == 1, f"poll_tick failed to wake display: mon={mon_polled} calls={eco_calls}"
+
+            # Re-enter standby and verify explicit s5_pwr_wake_standby() restores both flags cleanly
+            g.wmem(0x08AA0D00, bytes([1, 0, 1, 0]))
+            _, rc_slp2 = vq.run_thumb(g, pwr_sleep_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=0, r1=0, lr=RET_TRAP)
+            assert rc_slp2 == 0
             _, rc_wk = vq.run_thumb(g, pwr_wake_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
-            assert rc_wk == 0 and eco_calls["rst"] == 1, f"wake failed: rc={rc_wk} calls={eco_calls}"
+            mon_wk = struct.unpack("<H", g.rmem(0x08AA0CC6, 2))[0]
+            lv_wk = g.rmem(0x08AA68DC, 1)[0]
+            assert rc_wk == 0 and mon_wk == 0 and lv_wk == 0 and eco_calls["lv_exit"] == 1 and eco_calls["rst"] == 1, (
+                f"wake failed: rc={rc_wk} mon={mon_wk} lv={lv_wk} calls={eco_calls}"
+            )
+            # 3) After wake: BL at 0x06644948 passes through again to 0x0664454E
+            _, rc_eye2 = vq.run_thumb(g, 0x06644948, RET_TRAP, {0x0664494C}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
+            assert rc_eye2 == 1 and eco_calls["eye"] == 2, f"Post-wake eye sensor failed: rc={rc_eye2} calls={eco_calls}"
             _, rc_st2 = vq.run_thumb(g, pwr_get_state_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=pwr_st_va, lr=RET_TRAP)
-            _, in_stb2, _, _ = g.rmem(pwr_st_va, 4)
+            in_stb2, _, _, _ = g.rmem(pwr_st_va, 4)
             assert rc_st2 == 0 and in_stb2 == 0, f"Expected in_standby==0 after wake: rc={rc_st2} in_stb={in_stb2}"
             if "s_sys_pwr" in plg_syms and "gal_has_standby_api" in plg_syms:
                 gal_base = rec["load_base"]
@@ -225,7 +286,7 @@ def main() -> None:
                 has_stb_fn = (gal_base + plg_syms["gal_has_standby_api"]) | 1
                 _, rc_hs = vq.run_thumb(g, has_stb_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
                 assert rc_hs == 1, f"gal_has_standby_api() returned {rc_hs}, expected 1"
-            print(f"[PASS] 3. Core s5_pwr API verified on real stock 03_program.bin (FP OK + standby/keep-awake/wake + galios v4 bind): {eco_calls}")
+            print(f"[PASS] 3. Core s5_pwr API verified on real stock 03_program.bin (eco[1] preserved + poll_tick wake + wake_standby + galios v4 bind): {eco_calls}")
 
             # 4. DevLink Hot-Unload (S5_DEINIT_UNLOAD) + Power-Off (S5_DEINIT_POWER_OFF via core_shutdown)
             name_va = 0x0A004200
@@ -233,7 +294,9 @@ def main() -> None:
             _, rc_un = vq.run_thumb(g, unload_fn, RET_TRAP, {RET_TRAP}, h_pwr, r0=name_va, lr=RET_TRAP)
             assert rc_un == 0, f"s5_plugin_unload('galios.s5p') failed: rc={rc_un}"
             vq.run_thumb(g, shutdown_fn, RET_TRAP, {RET_TRAP}, h_pwr, lr=RET_TRAP)
-            print("[PASS] 4. S5_DEINIT_UNLOAD & core_shutdown (S5_DEINIT_POWER_OFF) clean teardown!")
+            eye_restored = g.rmem(0x06644948, 4)
+            assert eye_restored == eye_stock_bytes, f"0x06644948 not restored on core_shutdown: {eye_restored.hex()}"
+            print("[PASS] 4. S5_DEINIT_UNLOAD & core_shutdown (S5_DEINIT_POWER_OFF) clean teardown (+ 0x06644948 restored)!")
 
     print("ALL 4 GALIOS QEMU TESTS PASSED!")
 

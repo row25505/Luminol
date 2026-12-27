@@ -1,22 +1,29 @@
 /* Luminol Core Power / Sleep Primitives (S5SysSvc v4)
  *
- * Wraps verified MC801 V2.90 Eco/Standby/Sleep firmware routines with runtime
- * 16-bit Thumb prologue fingerprint verification and native safety gates.
- *   - Standby mode (S5_PWR_MODE_STANDBY) stops Eco Timer #1, marks
- *     ECO_STATE_MON_OFF (2) with state[1]!=0 before blanking LCD/EVF for native
- *     S1 wake, and enters LiveView standby (task 0x76 msg 0x17) while keeping
- *     Wi-Fi/BLE and CPU3 Linux alive.
+ * Wraps verified MC801 V2.90 Eco/Standby firmware routines with native safety
+ * gates (Eco FSM states 3/4/5/7, power-off, LiveView, busy, can_sleep):
+ *   - Standby mode (S5_PWR_MODE_STANDBY) stops Eco Timer #1, blanks LCD/EVF
+ *     (0x08AA0CC6 bit 1), sets ECO_STATE_MON_OFF (2) WITHOUT modifying
+ *     S5_VAR_ECO_STATE[1] (avoiding stock 0x06844EE8 immediate wake-back when
+ *     menu Auto-LVF-Off is disabled), and enters LiveView standby (0x08AA68DC=1).
+ *   - s5_pwr_poll_tick() runs from ui_hook_heartbeat(): when a native S1/key/
+ *     touch/dial wake calls 0x06844DD4 -> lv_standby_exit() (clearing
+ *     0x08AA68DC to 0) while disp_mon_mask bit 1 is still set, it completes
+ *     s5_fw_disp_mon_off_set(0, 2) within ~10-16 ms.
  *   - s5_pwr_keep_awake(1) skips s5_fw_eco_timer_reset() while in standby so
  *     periodic network keep-alive does NOT wake the screen or CMOS.
- *   - Tracks plugin standby ownership (PC-first) and wakes on plugin unload.
+ *   - s5_pwr_init() installs a single BL hook at 0x06644948 (eye_sensor_sw_call,
+ *     0x066448FA -> 0x0664454E) so EVF proximity sensor edges are ignored while
+ *     soft standby is active (no background LCD<->EVF toggle or 0x06644B5A wake).
  */
 #include "s5_pwr_abi.h"
 #include "s5_sdk.h"
-#include "s5_sync.h"
-#include "s5_plugin_abi.h"
+#include "s5_hook.h"
 #include "s5_ui_abi.h"
 #include "s5_key_abi.h"
 #include "common/s5_bits.h"
+
+#define VA_EYE_SENSOR_SW_CALL   0x06644948u /* BL 0x0664454E inside 0x066448FA (stock: f7ff fe01) */
 
 #define ECO_STATE_MON_OFF       2u
 #define ECO_STATE_PRE_MON_OFF   3u
@@ -26,92 +33,123 @@
 #define ECO_CAN_SLEEP_MODE      9u
 #define PHYS_PWR_SW_ON_BIT      0x00000001u
 
-static S5TaskMutex s_pwr_lock     = S5_TASK_MUTEX_INIT;
-static uint8_t     s_fp_checked   = 0u;
-static uint8_t     s_fp_ok        = 0u;
-static int32_t     s_standby_owner = -1;
+typedef uint32_t (*s5_eye_sensor_fn)(const void *pkt);
 
-#ifdef S5_HOST_TEST
-static int     s_test_fp_ok        = 1;
-static int32_t s_test_caller_owner = -1;
-static int     s_test_owner_set    = 0;
+static volatile uint8_t s_standby_armed   = 0u;
+static S5HookId         s_hk_eye_sensor   = S5_HOOK_INVALID_ID;
+static s5_eye_sensor_fn s_next_eye_sensor = 0;
 
-void s5_pwr_test_reset(void) {
-    s5_mutex_init(&s_pwr_lock);
-    s_fp_checked        = 0u;
-    s_fp_ok             = 0u;
-    s_standby_owner     = -1;
-    s_test_fp_ok        = 1;
-    s_test_caller_owner = -1;
-    s_test_owner_set    = 0;
+static int pwr_is_standby_hw(void) {
+    return ((S5_VAR_DISP_MON_MASK & 2u) != 0u || S5_VAR_LV_STANDBY != 0u) ? 1 : 0;
 }
 
-void s5_pwr_test_set_fp_ok(int ok) {
-    s_test_fp_ok = ok ? 1 : 0;
-    s_fp_ok      = (uint8_t)s_test_fp_ok;
-    __atomic_store_n(&s_fp_checked, 1u, __ATOMIC_RELEASE);
+static uint32_t pwr_hook_eye_sensor(const void *pkt) {
+    if (s_standby_armed != 0u) {
+        uint32_t eco_st = (uint32_t)S5_VAR_ECO_STATE[0];
+        if ((S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) != 0u &&
+            S5_VAR_POFF_REASON == 0u &&
+            eco_st != ECO_STATE_SLEEP_COMMIT &&
+            eco_st != ECO_STATE_SLEEP_PREP &&
+            (S5_VAR_DISP_MON_MASK & 2u) != 0u &&
+            S5_VAR_LV_STANDBY != 0u) {
+            return 0u; /* Ignore EVF proximity sensor while in soft standby */
+        }
+    }
+    return s_next_eye_sensor ? s_next_eye_sensor(pkt) : 0u;
 }
-
-void s5_pwr_test_set_caller_owner(int32_t slot) {
-    s_test_caller_owner = slot;
-    s_test_owner_set    = 1;
-}
-#endif
 
 void s5_pwr_init(void) {
-    s5_mutex_init(&s_pwr_lock);
-    s_fp_ok         = 0u;
-    s_standby_owner = -1;
-    __atomic_store_n(&s_fp_checked, 0u, __ATOMIC_RELEASE);
-}
-
+    s_standby_armed   = 0u;
+    s_hk_eye_sensor   = S5_HOOK_INVALID_ID;
+    s_next_eye_sensor = 0;
 #ifndef S5_HOST_TEST
-static int pwr_fp_match(uint32_t addr, uint16_t hw0, uint16_t hw1) {
-    const volatile uint16_t *p = (const volatile uint16_t *)(uintptr_t)addr;
-    return (p[0] == hw0 && p[1] == hw1) ? 1 : 0;
-}
+    (void)s5_hook_bl(VA_EYE_SENSOR_SW_CALL, (void *)pwr_hook_eye_sensor,
+                     &s_hk_eye_sensor, (void **)&s_next_eye_sensor);
 #endif
+}
 
-static int pwr_check_fp(void) {
+void s5_pwr_shutdown(void) {
+    s_standby_armed = 0u;
+    s5_dmb_sy();
+#ifndef S5_HOST_TEST
+    if (s_hk_eye_sensor != S5_HOOK_INVALID_ID)
+        (void)s5_hook_remove(s_hk_eye_sensor);
+#endif
+    s_hk_eye_sensor   = S5_HOOK_INVALID_ID;
+    s_next_eye_sensor = 0;
+}
+
+void s5_pwr_shutdown_poweroff(void) {
+    /* Strictly pure-RAM, 0 ms teardown; code restoration is handled by s5_hook_remove_all_poweroff(). */
+    s_standby_armed   = 0u;
+    s_hk_eye_sensor   = S5_HOOK_INVALID_ID;
+    s_next_eye_sensor = 0;
+}
+
 #ifdef S5_HOST_TEST
-    if (__atomic_load_n(&s_fp_checked, __ATOMIC_ACQUIRE))
-        return (int)s_fp_ok;
-    s_fp_ok = (uint8_t)(s_test_fp_ok ? 1u : 0u);
-    __atomic_store_n(&s_fp_checked, 1u, __ATOMIC_RELEASE);
-    return (int)s_fp_ok;
-#else
-    if (__atomic_load_n(&s_fp_checked, __ATOMIC_ACQUIRE))
-        return (int)s_fp_ok;
-    int ok = 1;
-    if (!pwr_fp_match(0x06844862u, 0xB570u, 0x460Du)) ok = 0; /* eco_can_sleep */
-    if (!pwr_fp_match(0x068449A6u, 0xB570u, 0xF667u)) ok = 0; /* eco_fsm_step */
-    if (!pwr_fp_match(0x06844BEEu, 0x49EFu, 0x2007u)) ok = 0; /* eco_ps_lvf_sleep */
-    if (!pwr_fp_match(0x06844CCAu, 0x49B8u, 0x2000u)) ok = 0; /* eco_is_mon_off */
-    if (!pwr_fp_match(0x06844DD4u, 0xB570u, 0x4D75u)) ok = 0; /* eco_timer_reset */
-    if (!pwr_fp_match(0x06844F66u, 0x2100u, 0x2009u)) ok = 0; /* eco_key_sleep_req */
-    if (!pwr_fp_match(0x06842A8Eu, 0x2800u, 0xB510u)) ok = 0; /* eco_timer_stop */
-    if (!pwr_fp_match(0x066ABCDCu, 0xF7FFu, 0xBB75u)) ok = 0; /* eco_busy_check */
-    if (!pwr_fp_match(0x066AE118u, 0xB510u, 0x4CA2u)) ok = 0; /* disp_mon_off_set */
-    if (!pwr_fp_match(0x0667B842u, 0xB51Fu, 0x488Eu)) ok = 0; /* lv_standby_enter */
-    if (!pwr_fp_match(0x066BE4AEu, 0xF184u, 0xBCB3u)) ok = 0; /* eco_5min_reset */
-    if (!pwr_fp_match(0x066BFD22u, 0x48FEu, 0x6A81u)) ok = 0; /* phys_key_gate */
-    s_fp_ok = (uint8_t)(ok ? 1u : 0u);
-    __atomic_store_n(&s_fp_checked, 1u, __ATOMIC_RELEASE);
-    return ok;
+uint32_t s5_pwr_test_eye_sensor_hook(const void *pkt, uint32_t (*orig_fn)(const void *)) {
+    s5_eye_sensor_fn prev = s_next_eye_sensor;
+    s_next_eye_sensor = orig_fn;
+    uint32_t rv = pwr_hook_eye_sensor(pkt);
+    s_next_eye_sensor = prev;
+    return rv;
+}
 #endif
+
+int s5_pwr_sleep(uint32_t mode, uint32_t flags) {
+    if (mode != S5_PWR_MODE_STANDBY || (flags & ~S5_PWR_F_VALID_MASK) != 0u)
+        return S5_PWR_ERR_INVAL;
+    if ((S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) == 0u || S5_VAR_POFF_REASON != 0u)
+        return S5_PWR_ERR_POFF;
+
+    uint32_t eco_st = (uint32_t)S5_VAR_ECO_STATE[0];
+    if (eco_st == ECO_STATE_SLEEP_COMMIT || eco_st == ECO_STATE_SLEEP_PREP)
+        return S5_PWR_ERR_ALREADY;
+    if (eco_st == ECO_STATE_PRE_MON_OFF || eco_st == ECO_STATE_DELAY_5S)
+        return S5_PWR_ERR_BUSY;
+
+    if (s5_ui_is_open() && !(flags & S5_PWR_F_CLOSE_UI))
+        return S5_PWR_ERR_UI_OPEN;
+
+    /* Idempotent standby check BEFORE LiveView/gate checks because display is already off */
+    if ((S5_VAR_DISP_MON_MASK & 2u) != 0u && S5_VAR_LV_STANDBY != 0u) {
+        if (s5_ui_is_open() && (flags & S5_PWR_F_CLOSE_UI))
+            s5_ui_close(1);
+        s5_fw_eco_timer_stop(1u);
+        s_standby_armed = 1u;
+        s5_dmb_sy();
+        return S5_PWR_OK;
+    }
+
+    if (!(flags & S5_PWR_F_ALLOW_NON_LV) && !s5_is_live_shooting_view())
+        return S5_PWR_ERR_NOT_LV;
+    if (s5_fw_eco_busy_check() != 0u)
+        return S5_PWR_ERR_BUSY;
+    if (s5_fw_eco_can_sleep(ECO_CAN_SLEEP_MODE, 0u) != ECO_CAN_SLEEP_MODE)
+        return S5_PWR_ERR_BLOCKED;
+
+    if (s5_ui_is_open())
+        s5_ui_close(1);
+
+    /* Never touch S5_VAR_ECO_STATE[1] — stock 0x06844EE8 reverts mismatches immediately. */
+    s5_fw_eco_timer_stop(1u);
+    s5_fw_disp_mon_off_set(1u, 2u);
+    S5_VAR_ECO_STATE[0] = ECO_STATE_MON_OFF;
+    s5_dmb_sy();
+    s5_fw_lv_standby_enter();
+    s5_dmb_sy();
+    if (S5_VAR_LV_STANDBY != 0u) {
+        s_standby_armed = 1u;
+        s5_dmb_sy();
+        return S5_PWR_OK;
+    }
+    /* Previous lv_standby_exit still settling; revert monitor blank cleanly */
+    s5_fw_disp_mon_off_set(0u, 2u);
+    s5_fw_eco_timer_reset();
+    return S5_PWR_ERR_BUSY;
 }
 
-static int32_t pwr_resolve_caller_owner(uintptr_t ret_pc) {
-#ifdef S5_HOST_TEST
-    if (s_test_owner_set)
-        return s_test_caller_owner;
-#endif
-    return s5_plugin_find_owner_by_pc(ret_pc & ~(uintptr_t)1u);
-}
-
-static int pwr_wake_standby_locked(void) {
-    if (!pwr_check_fp())
-        return S5_PWR_ERR_FP;
+int s5_pwr_wake_standby(void) {
     if ((S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) == 0u || S5_VAR_POFF_REASON != 0u)
         return S5_PWR_ERR_POFF;
 
@@ -119,153 +157,70 @@ static int pwr_wake_standby_locked(void) {
     if (eco_st == ECO_STATE_SLEEP_COMMIT || eco_st == ECO_STATE_SLEEP_PREP)
         return S5_PWR_ERR_ALREADY;
 
-    if (s5_fw_eco_is_mon_off() != 0u) {
+    if (pwr_is_standby_hw() || s_standby_armed != 0u) {
         if (s5_fw_eco_busy_check() != 0u)
             return S5_PWR_ERR_BUSY;
+        s_standby_armed = 0u;
+        s5_dmb_sy();
+        s5_fw_disp_mon_off_set(0u, 2u);
+        s5_fw_lv_standby_exit();
         s5_fw_eco_timer_reset();
-        if (s5_fw_eco_is_mon_off() != 0u)
+        if (pwr_is_standby_hw())
             return S5_PWR_ERR_BUSY;
     }
-    s_standby_owner = -1;
     return S5_PWR_OK;
 }
 
-int s5_pwr_sleep(uint32_t mode, uint32_t flags) {
-    uintptr_t caller_pc = (uintptr_t)__builtin_return_address(0);
-    if (mode > S5_PWR_MODE_SLEEP_5S || flags != 0u)
-        return S5_PWR_ERR_INVAL;
-
-    int rc = S5_PWR_OK;
-    s5_mutex_lock(&s_pwr_lock);
-    if (!pwr_check_fp()) {
-        rc = S5_PWR_ERR_FP;
-        goto out;
-    }
-    if (s5_ui_is_open()) {
-        rc = S5_PWR_ERR_UI_OPEN;
-        goto out;
-    }
-    if ((S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) == 0u || S5_VAR_POFF_REASON != 0u) {
-        rc = S5_PWR_ERR_POFF;
-        goto out;
-    }
+void s5_pwr_poll_tick(void) {
+    if (!s_standby_armed)
+        return;
 
     uint32_t eco_st = (uint32_t)S5_VAR_ECO_STATE[0];
-    if (eco_st == ECO_STATE_SLEEP_COMMIT || eco_st == ECO_STATE_SLEEP_PREP) {
-        rc = S5_PWR_ERR_ALREADY;
-        goto out;
-    }
-    if (eco_st == ECO_STATE_PRE_MON_OFF) {
-        rc = S5_PWR_ERR_BUSY;
-        goto out;
-    }
-    if (eco_st == ECO_STATE_DELAY_5S) {
-        rc = (mode == S5_PWR_MODE_SLEEP_5S) ? S5_PWR_ERR_ALREADY : S5_PWR_ERR_BUSY;
-        goto out;
-    }
-
-    /* Idempotent standby check BEFORE LiveView/gate checks because display is already off */
-    if (mode == S5_PWR_MODE_STANDBY && s5_fw_eco_is_mon_off() != 0u) {
-        s5_fw_eco_timer_stop(1u);
-        if (s_standby_owner < 0)
-            s_standby_owner = pwr_resolve_caller_owner(caller_pc);
-        goto out;
-    }
-
-    if (!s5_is_live_shooting_view()) {
-        rc = S5_PWR_ERR_NOT_LV;
-        goto out;
-    }
-    if (s5_fw_eco_busy_check() != 0u) {
-        rc = S5_PWR_ERR_BUSY;
-        goto out;
-    }
-    if (s5_fw_eco_can_sleep(ECO_CAN_SLEEP_MODE, 0u) != ECO_CAN_SLEEP_MODE) {
-        rc = S5_PWR_ERR_BLOCKED;
-        goto out;
-    }
-
-    if (mode == S5_PWR_MODE_STANDBY) {
-        s5_fw_eco_timer_stop(1u);
-        /* Mark ECO_STATE_MON_OFF before blanking display so concurrent wake sees mon_off==1 */
-        if (S5_VAR_ECO_STATE[1] == 0u)
-            S5_VAR_ECO_STATE[1] = 1u;
-        S5_VAR_ECO_STATE[0] = ECO_STATE_MON_OFF;
+    if ((S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) == 0u ||
+        S5_VAR_POFF_REASON != 0u ||
+        eco_st == ECO_STATE_SLEEP_COMMIT ||
+        eco_st == ECO_STATE_SLEEP_PREP) {
+        s_standby_armed = 0u;
         s5_dmb_sy();
-        s_standby_owner = pwr_resolve_caller_owner(caller_pc);
-        s5_fw_disp_mon_off_set(1u, 2u);
-        s5_fw_lv_standby_enter();
-    } else if (mode == S5_PWR_MODE_SLEEP_IMM) {
-        s_standby_owner = -1;
-        s5_fw_eco_ps_lvf_sleep();
-    } else {
-        s_standby_owner = -1;
-        s5_fw_eco_key_sleep_req();
-    }
-
-out:
-    s5_mutex_unlock(&s_pwr_lock);
-    return rc;
-}
-
-int s5_pwr_wake_standby(void) {
-    s5_mutex_lock(&s_pwr_lock);
-    int rc = pwr_wake_standby_locked();
-    s5_mutex_unlock(&s_pwr_lock);
-    return rc;
-}
-
-void s5_pwr_release_owner(int32_t owner_slot) {
-    if (owner_slot < 0)
         return;
-    s5_mutex_lock(&s_pwr_lock);
-    if (s_standby_owner == owner_slot) {
-        s_standby_owner = -1;
-        (void)pwr_wake_standby_locked();
     }
-    s5_mutex_unlock(&s_pwr_lock);
+
+    if (S5_VAR_LV_STANDBY == 0u) {
+        s_standby_armed = 0u;
+        s5_dmb_sy();
+        if ((S5_VAR_DISP_MON_MASK & 2u) != 0u)
+            s5_fw_disp_mon_off_set(0u, 2u);
+    }
 }
 
 void s5_pwr_keep_awake(int preserve_standby) {
-    s5_mutex_lock(&s_pwr_lock);
-    if (!pwr_check_fp())
-        goto out;
     if ((S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) == 0u || S5_VAR_POFF_REASON != 0u)
-        goto out;
+        return;
     if (s5_fw_phys_key_gate() != 0)
-        goto out;
+        return;
 
-    if (preserve_standby && s5_fw_eco_is_mon_off() != 0u) {
+    if (preserve_standby && pwr_is_standby_hw()) {
         /* NEVER call s5_fw_eco_timer_reset() in standby — it wakes LCD/EVF & LiveView! */
         s5_fw_eco_timer_stop(1u);
         s5_fw_eco_5min_reset();
     } else {
-        s_standby_owner = -1;
         s5_fw_eco_timer_reset();
         s5_fw_eco_5min_reset();
     }
-
-out:
-    s5_mutex_unlock(&s_pwr_lock);
 }
 
 int s5_pwr_get_state(S5PwrState *out_state) {
     if (!out_state)
         return S5_PWR_ERR_INVAL;
-    out_state->fp_ok       = 0u;
-    out_state->in_standby  = 0u;
-    out_state->eco_state   = 0u;
-    out_state->can_standby = 0u;
-
-    uint8_t fp     = (uint8_t)(pwr_check_fp() ? 1u : 0u);
     uint8_t eco_st = S5_VAR_ECO_STATE[0];
-    uint8_t in_stb = (fp && s5_fw_eco_is_mon_off() != 0u) ? 1u : 0u;
+    uint8_t in_stb = (uint8_t)pwr_is_standby_hw();
 
-    out_state->fp_ok      = fp;
-    out_state->eco_state  = eco_st;
-    out_state->in_standby = in_stb;
+    out_state->in_standby  = in_stb;
+    out_state->eco_state   = eco_st;
+    out_state->can_standby = 0u;
+    out_state->reserved    = 0u;
 
-    if (fp && !s5_ui_is_open() &&
+    if (!s5_ui_is_open() &&
         (S5_VAR_PHYS_PWR_SW & PHYS_PWR_SW_ON_BIT) != 0u &&
         S5_VAR_POFF_REASON == 0u &&
         eco_st != ECO_STATE_PRE_MON_OFF &&

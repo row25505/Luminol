@@ -26,6 +26,7 @@
 #include "s5_heap_abi.h"
 #include "s5_sched_abi.h"
 #include "s5_wifi_ui.h"
+#include "s5_pwr_abi.h"
 #include "s5_sdk.h"
 #include "common/s5_bits.h"
 
@@ -4047,6 +4048,7 @@ static void ui_hook_heartbeat(void) {
     int polled_net = 0;
     uint32_t hw = *(const volatile uint32_t *)(uintptr_t)VA_RTOS_SYSTIM_MS;
     s5_key_remote_tick(hw);
+    s5_pwr_poll_tick();
     if (hw != 0u) {
         if (!s_hw_ms_init || (hw - s_last_hb_ms) >= 50u) {
             uint32_t delta = 1u;

@@ -261,7 +261,6 @@ static const S5BleBusSvc g_svc_blebus = {
     .send          = s5_ble_bus_send,
     .get_link_info = s5_ble_bus_get_link_info,
     .set_low_power = s5_ble_bus_set_low_power,
-    .get_caps      = s5_ble_bus_get_caps,
 };
 
 static void core_register_services(void) {
@@ -338,6 +337,7 @@ static void core_hook_power_off(void) {
         s5_cpu3_shutdown_poweroff();
         s5_key_shutdown();
         s5_photo_shutdown_poweroff();
+        s5_pwr_shutdown_poweroff();
         s5_hook_remove_all_poweroff();
         s5_kv_shutdown_poweroff();
         s5_heap_shutdown_poweroff();
@@ -390,6 +390,7 @@ int core_shutdown(void) {
     s5_cpu3_shutdown();
     s5_key_shutdown();
     s5_photo_shutdown();
+    s5_pwr_shutdown();
     s5_hook_remove_all();
     s5_kv_shutdown();
     s5_log_shutdown();
@@ -422,6 +423,7 @@ static void core_cold_reboot(void) {
     s5_cpu3_clear_marker();
     s5_key_shutdown();
     s5_photo_shutdown();
+    s5_pwr_shutdown();
     s5_hook_remove_all();
     s5_kv_shutdown();
     s5_log_shutdown();
@@ -580,7 +582,6 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     s5_key_init();
     s5_net_init();
     s5_sched_init();
-    s5_pwr_init();
     s5_ble_bus_init();
     s5_cpu3_init(env);
     core_register_services();
@@ -601,6 +602,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
     /* 0. Reserve physical key poll gate (0x06642F5C) AND Core power-off/pre-poff hooks
      *    as HEAD BEFORE any plugin loads so plugin slot pressure can never starve teardown! */
     s5_ui_install_phys_gate_hook();
+    s5_pwr_init();
     (void)s5_hook_bl(VA_POFF_PRE_FLUSH_A, (void *)core_hook_pre_poff_a,
                      &s_hk_pre_poff_a, (void **)&s_next_pre_poff_a);
     (void)s5_hook_bl(VA_POFF_PRE_FLUSH_B, (void *)core_hook_pre_poff_b,
