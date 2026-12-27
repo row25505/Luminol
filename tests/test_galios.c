@@ -1086,23 +1086,27 @@ static void test_galios_svc(void) {
     assert(s_enable == 0 && s_remote_en == 0u && s_ap_en == 0 && s_running == 0u && s_srv.ap_started == 0u);
     s_mock_wifi_ctrl_rc = S5_NET_OK;
 
-    /* External STA LAN already up -> remote_start(5,0) MUST preserve STA, never mutate s_enable, never leak AP SSID/PSK */
+    /* Explicit BLE 5G AP request while STA LAN was up -> MUST switch to camera's own 5G AP
+     * and wait until ap0 (not stale wlan0 IP) is up before reporting WIFI_UP! */
     s_mock_wifi_up = 1;
-    s_mock_ipv4_be = 0x2D01A8C0u; /* 192.168.1.45 */
-    assert(s_galios_svc.remote_start(5u, 0u) == 0);
-    assert(s_enable == 0 && s_remote_en == 1u && s_running == 1u && s_ap_en == 0 && s_srv.ap_started == 0u);
+    s_mock_ipv4_be = 0x2D01A8C0u; /* stale wlan0 192.168.1.45 */
+    assert(s_galios_svc.remote_start(5u, 1u) == 0);
+    assert(s_enable == 0 && s_remote_en == 1u && s_running == 1u && s_ap_en == 1 && s_srv.ap_started == 1u);
     assert(s_galios_svc.get_wifi_info(&info) == 0);
-    assert((info.flags & (S5_GAL_WIFI_F_RUNNING | S5_GAL_WIFI_F_WIFI_UP)) ==
-           (S5_GAL_WIFI_F_RUNNING | S5_GAL_WIFI_F_WIFI_UP));
-    assert((info.flags & S5_GAL_WIFI_F_AP_ACTIVE) == 0u);
-    assert(info.ipv4_be == 0x2D01A8C0u && info.ssid[0] == '\0' && info.psk[0] == '\0' && info.band == 0u);
+    assert((info.flags & S5_GAL_WIFI_F_WIFI_UP) == 0u && info.ipv4_be == 0u); /* stale wlan0 ignored */
+    s_mock_ipv4_be = 0x0136A8C0u; /* ap0 192.168.54.1 now up */
+    assert(s_galios_svc.get_wifi_info(&info) == 0);
+    assert((info.flags & (S5_GAL_WIFI_F_RUNNING | S5_GAL_WIFI_F_AP_ACTIVE | S5_GAL_WIFI_F_WIFI_UP)) ==
+           (S5_GAL_WIFI_F_RUNNING | S5_GAL_WIFI_F_AP_ACTIVE | S5_GAL_WIFI_F_WIFI_UP));
+    assert(info.ipv4_be == 0x0136A8C0u && info.band == 5u && info.channel == 36u &&
+           strncmp(info.ssid, "Luminol-S5-", 11u) == 0 && strlen(info.psk) == 10u);
 
     /* UI disable cleanly stops a BLE-started session too */
     s_boot_ready = 1u;
     ui_set_en(0, 0);
     assert(s_running == 0u && s_remote_en == 0u && s_ap_en == 0);
 
-    printf("[PASS] 6. S5GaliosSvc: session-only remote 5G/2.4G AP, band-switch HS, BUSY rollback, STA preservation & clean stop\n");
+    printf("[PASS] 6. S5GaliosSvc: session-only remote 5G/2.4G AP, STA->AP switch, band-switch HS, BUSY rollback & clean stop\n");
 }
 
 int main(void) {

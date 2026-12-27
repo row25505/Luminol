@@ -464,11 +464,11 @@ static int gal_apply_perf(int enable_fast) {
     return 0;
 }
 
-/* Returns: 0 = AP started/active/stopped, 1 = skipped because external STA link is already up,
+/* Returns: 0 = AP started/active/stopped, 1 = skipped because external STA link is already up (when !force_ap),
  *          S5_NET_ERR_BUSY (-7) if stock Wi-Fi owns MT6630, or <0 on other error.
  * Note: s5netd wifi_ctrl_start_ap() calls wifi_ctrl_teardown() itself and honors
  * S5_NET_WIFI_F_HIGH_SPEED directly in req.flags (no redundant MODE_STOP needed on band switch). */
-static int gal_apply_ap_ch(int enable_ap, uint8_t channel, int high_speed) {
+static int gal_apply_ap_ch(int enable_ap, uint8_t channel, int high_speed, int force_ap) {
     if (!s_api || !s_api->net_wifi_ctrl || !s_api->net_is_enabled || !s_api->net_is_enabled())
         return -1;
     uint8_t want_ch = (channel == 6u) ? 6u : 36u;
@@ -477,8 +477,8 @@ static int gal_apply_ap_ch(int enable_ap, uint8_t channel, int high_speed) {
             (void)gal_apply_perf(high_speed ? 1 : 0);
             return 0;
         }
-        if (!s_srv.ap_started) {
-            /* Never tear down an already-connected external Wi-Fi STA link (e.g. home LAN) */
+        if (!force_ap && !s_srv.ap_started) {
+            /* Background deferred retry must never tear down an already-connected STA link */
             S5NetStatus ns;
             memset(&ns, 0, sizeof(ns));
             if (s_api->net_get_status && s_api->net_get_status(&ns) == 0 &&
@@ -515,7 +515,7 @@ static int gal_apply_ap_ch(int enable_ap, uint8_t channel, int high_speed) {
 
 static void gal_apply_ap(int enable_ap) {
     uint8_t ch = (s_srv.ap_req_channel == 6u) ? 6u : 36u;
-    (void)gal_apply_ap_ch(enable_ap, ch, s_srv.perf_boosted ? 1 : 0);
+    (void)gal_apply_ap_ch(enable_ap, ch, s_srv.perf_boosted ? 1 : 0, 0);
 }
 
 /* ============================================================================
@@ -2031,7 +2031,7 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
     /* Retry deferred AP start once linux_ready is up (never tramples active STA link) */
     if (has_ns && ns.linux_ready && s_ap_en && !s_srv.ap_started && !ns.wifi_up) {
         uint8_t ch = (s_srv.ap_req_channel == 6u) ? 6u : 36u;
-        int ap_rc = gal_apply_ap_ch(1, ch, s_srv.perf_boosted ? 1 : 0);
+        int ap_rc = gal_apply_ap_ch(1, ch, s_srv.perf_boosted ? 1 : 0, 0);
         if (ap_rc != 0) s_ap_en = 0; /* Clear on error (BUSY) or external STA active */
     }
 
@@ -2272,7 +2272,7 @@ static void ui_set_ap(void *ctx, int32_t v) {
     s_ap_en = v ? 1 : 0;
     if (gal_load_u8(&s_running)) {
         uint8_t ch = (s_srv.ap_req_channel == 6u) ? 6u : 36u;
-        int ap_rc = gal_apply_ap_ch(s_ap_en, ch, s_srv.perf_boosted ? 1 : 0);
+        int ap_rc = gal_apply_ap_ch(s_ap_en, ch, s_srv.perf_boosted ? 1 : 0, 1);
         if (s_ap_en && ap_rc != 0) s_ap_en = 0;
     }
     if (s_api && s_api->ui_invalidate) s_api->ui_invalidate();
@@ -2371,7 +2371,8 @@ static int gal_svc_remote_start(uint8_t band, uint8_t high_speed) {
         S5NetStatus ns;
         memset(&ns, 0, sizeof(ns));
         if (s_api->net_get_status && s_api->net_get_status(&ns) == 0 && ns.linux_ready) {
-            int ap_rc = gal_apply_ap_ch(1, want_ch, high_speed ? 1 : 0);
+            /* Explicit user BLE hotspot request: always switch to camera's own 5G/2.4G AP (force_ap=1) */
+            int ap_rc = gal_apply_ap_ch(1, want_ch, high_speed ? 1 : 0, 1);
             if (ap_rc < 0) {
                 s_ap_en = 0;
                 /* BUG-3: Roll back freshly started service so heap/timer aren't leaked on failure */
@@ -2380,11 +2381,6 @@ static int gal_svc_remote_start(uint8_t band, uint8_t high_speed) {
                     gal_stop_service(0);
                 }
                 return ap_rc;
-            }
-            if (ap_rc > 0) {
-                /* External STA link is already up; preserve it and apply perf on STA */
-                s_ap_en = 0;
-                (void)gal_apply_perf(high_speed ? 1 : 0);
             }
         } else {
             /* linux_ready not up yet: record desired perf so gal_apply_ap(1) passes it in MODE_AP */
@@ -2430,8 +2426,11 @@ static int gal_svc_get_wifi_info(S5GaliosWifiInfo *out) {
     memset(&ns, 0, sizeof(ns));
     if (s_api && s_api->net_get_status && s_api->net_get_status(&ns) == 0 &&
         ns.wifi_up && ns.ipv4_be != 0u) {
-        fl |= S5_GAL_WIFI_F_WIFI_UP;
-        out->ipv4_be = ns.ipv4_be;
+        /* When AP is active/starting, only report WIFI_UP once ap0 (not stale wlan0) is up */
+        if (!s_srv.ap_started || gal_is_ap_iface(&ns)) {
+            fl |= S5_GAL_WIFI_F_WIFI_UP;
+            out->ipv4_be = ns.ipv4_be;
+        }
     }
     out->flags = fl;
 
